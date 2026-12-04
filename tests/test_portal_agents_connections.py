@@ -1,5 +1,7 @@
 """Verify published connections through the portal and the agent's actual tool loop."""
 
+# ruff: noqa: RUF001 -- Russian chat text.
+
 import asyncio
 import json
 import stat
@@ -20,7 +22,7 @@ from test_portal_agents_engine import Model, call
 
 from corporate_kb.mcp.http_server import create_http_app
 from corporate_kb.mcp.servers import McpServerDefinition, McpServerRegistry
-from portal_agents import connections, http
+from portal_agents import connection_setup, connections, http
 
 ADMIN = {"X-KB-Admin-Password": "separate-test-admin-password"}
 READER = {"Authorization": "Bearer portal-test-reader-of-sufficient-length"}
@@ -44,6 +46,170 @@ async def browser(portal, factory=httpx.AsyncClient):
         factory(transport=httpx.ASGITransport(app=app), base_url="https://portal.test") as client,
     ):
         yield client
+
+
+async def setup_turn(client, turns, text):
+    turns.append({"text": text, "expected": turns[-1].get("next") if turns else None})
+    payload = [{"text": turn["text"], "expected": turn["expected"]} for turn in turns]
+    response = await client.post(ROOT + "/setup", headers=ADMIN, json={"turns": payload})
+    response.raise_for_status()
+    result = response.json()
+    turns[-1]["next"] = result["expected"]
+    return result
+
+
+async def test_chat_setup_verifies_ssh_and_keeps_keys_out_of_the_model(
+    portal, monkeypatch, caplog,
+):
+    key = Ed25519PrivateKey.generate().private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH,
+        serialization.NoEncryption(),
+    ).decode()
+    host = Ed25519PrivateKey.generate().public_key().public_bytes(
+        serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH,
+    ).decode()
+    probe = AsyncMock()
+    monkeypatch.setattr(connection_setup, "probe_git", probe)
+
+    def unexpected_model(*args, **kwargs):
+        pytest.fail("Credentials must not enter the model path")
+
+    monkeypatch.setattr(http, "create_model", unexpected_model)
+    chat_id = str(uuid4())
+    turns = []
+    async with browser(portal) as client:
+        question = {"turns": [{"text": "Подключи git@git.test:team/payments.git"}]}
+        foreign = {**ADMIN, "Origin": "https://foreign.test"}
+        for headers in (READER, foreign):
+            blocked = await client.post(ROOT + "/setup", headers=headers, json=question)
+            assert blocked.status_code == 403
+        assert (await setup_turn(client, turns, question["turns"][0]["text"]))["expected"] == (
+            "secret"
+        )
+        assert (await setup_turn(client, turns, key))["expected"] == "known_hosts"
+        reply = await setup_turn(client, turns, "wrong.test " + host)
+        assert reply["expected"] == "details"
+        assert (await client.get(ROOT, headers=ADMIN)).json()["sources"] == []
+        probe.assert_not_awaited()
+        reply = await setup_turn(client, turns, "git.test " + host)
+        assert reply["expected"] is None and "payments" in reply["text"]
+        probe.assert_awaited_once()
+        assert probe.await_args.args[0]["url"] == "ssh://git@git.test/team/payments.git"
+        tested_key = serialization.load_ssh_private_key(
+            probe.await_args.args[0]["secret"].encode(), password=None,
+        )
+        provided_key = serialization.load_ssh_private_key(key.encode(), password=None)
+        assert tested_key.public_key().public_bytes(
+            serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH,
+        ) == provided_key.public_key().public_bytes(
+            serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH,
+        )
+        for text in ("/подключения " + key, key):
+            rejected = await client.post("/agents/api/chat", headers=ADMIN,
+                                         json={"chat": chat_id, "question": text})
+            assert rejected.status_code == 422 and key.strip() not in rejected.text
+        assert (await client.get(f"/agents/api/chats/{chat_id}", headers=ADMIN)).json() == {
+            "messages": [],
+        }
+        assert "PRIVATE KEY" not in repr(reply) + caplog.text
+    async with browser(portal) as client:
+        saved = (await client.get(ROOT, headers=ADMIN)).json()["sources"]
+        assert [row["id"] for row in saved if row["has_secret"]] == ["payments"]
+        assert key.strip() not in repr(saved)
+
+
+async def test_chat_setup_requests_gradle_credentials_then_verifies_artifact(portal, monkeypatch):
+    token = "synthetic-password-for-gradle"
+    original = httpx.AsyncClient
+    requests = []
+
+    class Pom(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"<project/>"
+
+    async def remote(request):
+        requests.append(request)
+        assert request.url.host == "nexus.test"
+        if not request.headers.get("Authorization"):
+            return httpx.Response(401)
+        if request.url.path.endswith("/library/1.2/library-1.2.pom"):
+            return httpx.Response(200, stream=Pom())
+        return httpx.Response(403)
+
+    def client(**kwargs):
+        return original(**kwargs, transport=httpx.MockTransport(remote))
+
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+    turns = []
+    async with browser(portal, original) as browser_client:
+        start = await setup_turn(
+            browser_client, turns, "Подключи зависимости Gradle https://nexus.test/repo/",
+        )
+        assert start["expected"] == "username"
+        second = await setup_turn(
+            browser_client, turns, f"repoUsername=builder\nrepoPassword={token}",
+        )
+        assert second["expected"] == "coordinates"
+        reply = await setup_turn(browser_client, turns, "Проверь com.acme:library:1.2")
+        assert reply["expected"] is None and "POM" in reply["text"]
+        saved = await browser_client.get(ROOT, headers=ADMIN)
+        assert saved.json()["sources"][0]["has_secret"]
+        assert token not in saved.text + json.dumps(reply)
+        assert requests[-1].url.path == "/repo/com/acme/library/1.2/library-1.2.pom"
+
+
+async def test_chat_setup_discovers_mcp_and_only_publishes_verified_tools(portal, monkeypatch):
+    token = "synthetic-MCP-token=="
+    catalog = AsyncMock(return_value={"read_issue": True, "unknown_operation": False})
+    monkeypatch.setattr(connection_setup, "discover_read_tool_catalog", catalog)
+    turns = []
+    async with browser(portal) as client:
+        reply = await setup_turn(
+            client, turns, f"Подключи MCP https://jira.test/mcp с токеном {token}",
+        )
+        assert reply["expected"] is None and token not in reply["text"]
+        catalog.assert_awaited_once_with("https://jira.test/mcp", token)
+        saved = (await client.get(ROOT, headers=ADMIN)).json()["servers"]
+        assert saved[0]["tools"] == ["read_issue"] and saved[0]["has_token"]
+        assert token not in repr(saved)
+        inventory = (await client.get("/agents/api/resources", headers=READER)).json()
+        assert inventory["mcp"][0]["tools"] == ["read_issue"]
+
+
+async def test_chat_setup_does_not_forward_previous_token_when_endpoint_changes(
+    portal, monkeypatch,
+):
+    catalog = AsyncMock(side_effect=[OSError(), {"read_issue": True}])
+    monkeypatch.setattr(connection_setup, "discover_read_tool_catalog", catalog)
+    turns = []
+    async with browser(portal) as client:
+        initial = await setup_turn(
+            client, turns, "Подключи MCP https://original.test/mcp токен test-token",
+        )
+        assert initial["expected"] == "token"
+        assert (await client.get(ROOT, headers=ADMIN)).json()["servers"] == []
+        updated = await setup_turn(client, turns, "Адрес другой: https://replacement.test/mcp")
+        assert updated["expected"] is None
+        assert catalog.await_args.args == ("https://replacement.test/mcp", "")
+
+
+async def test_chat_setup_rechecks_mcp_tools_before_publishing_user_selection(portal, monkeypatch):
+    discover = AsyncMock(side_effect=[
+        {"find_build": False}, {"search_builds": False}, {"search_builds": False},
+    ])
+    monkeypatch.setattr(connection_setup, "discover_read_tool_catalog", discover)
+    turns = []
+    async with browser(portal) as client:
+        first = await setup_turn(client, turns, "Подключи MCP https://builds.test/mcp")
+        assert first["expected"] == "tools" and "find_build" in first["text"]
+        second = await setup_turn(client, turns, "find_build")
+        assert second["expected"] == "tools" and "search_builds" in second["text"]
+        assert (await client.get(ROOT, headers=ADMIN)).json()["servers"] == []
+        final = await setup_turn(client, turns, "search_builds")
+        assert final["expected"] is None
+        assert (await client.get(ROOT, headers=ADMIN)).json()["servers"][0]["tools"] == [
+            "search_builds",
+        ]
 
 
 async def test_admin_workspace_and_sources_remain_scoped_and_persist_across_restart(

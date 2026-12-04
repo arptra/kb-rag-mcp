@@ -9,8 +9,8 @@ import shlex
 import shutil
 import signal
 import subprocess
-from collections.abc import Awaitable, Callable
-from contextlib import suppress
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import urlsplit
@@ -25,6 +25,12 @@ from portal_agents.workspace import OfflineWorkspace
 _LIMIT = 32 * 1024 * 1024
 _COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_+.-]{0,127}")
 _BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,190}")
+
+
+class MavenResponseError(ToolException):
+    def __init__(self, status: int) -> None:
+        self.status = status
+        super().__init__(f"Maven returned HTTP {status}.")
 
 
 def _url(source: dict[str, str], scheme: str) -> str:
@@ -74,7 +80,7 @@ def validate_artifact_source(source: dict[str, str]) -> None:
 
     # OpenSSH itself matches hashes, patterns, port-qualified hosts and CA markers,
     # and verifies each returned public-key blob when asked for its fingerprint.
-    host = endpoint.hostname
+    host = endpoint.hostname or ""
     target = host if endpoint.port in (None, 22) else f"[{host}]:{endpoint.port}"
     try:
         with NamedTemporaryFile("w") as hosts:
@@ -125,10 +131,9 @@ async def _git(directory: Path, env: dict[str, str], *args: str) -> bytes:
             await proc.communicate()
 
 
-async def _snapshot(source: dict[str, str], ref: str) -> bytes:
+@contextmanager
+def _ssh_repository(source: dict[str, str]) -> Iterator[tuple[Path, dict[str, str], str]]:
     url = _url(source, "ssh")
-    if ref and (not _BRANCH.fullmatch(ref) or ".." in ref or "//" in ref):
-        raise ToolException("Use a branch or tag name.")
     if not source.get("secret") or not source.get("known_hosts"):
         raise ToolException("Configure the Git SSH key and verified known_hosts.")
     with TemporaryDirectory(prefix="portal-git-") as temp:
@@ -151,12 +156,46 @@ async def _snapshot(source: dict[str, str], ref: str) -> bytes:
             "GIT_TERMINAL_PROMPT": "0", "GIT_SSH_VARIANT": "ssh",
             "GIT_SSH_COMMAND": shlex.join(ssh),
         }
+        yield directory, env, url
+
+
+async def probe_git(source: dict[str, str]) -> None:
+    """Check read access with the same SSH identity and host verification as snapshots."""
+    with _ssh_repository(source) as (directory, env, url):
+        async with asyncio.timeout(20):
+            await _git(directory, env, "ls-remote", "--exit-code", "--", url, "HEAD")
+
+
+async def _snapshot(source: dict[str, str], ref: str) -> bytes:
+    if ref and (not _BRANCH.fullmatch(ref) or ".." in ref or "//" in ref):
+        raise ToolException("Use a branch or tag name.")
+    with _ssh_repository(source) as (directory, env, url):
         branch = ["--branch", ref] if ref else []
         async with asyncio.timeout(60):
             await _git(directory, env, "clone", "--bare", "--single-branch", "--depth=1",
                        "--no-tags", "--template=", *branch, "--", url, "repository.git")
             return await _git(directory, env, "--git-dir=repository.git", "archive",
                               "--format=tar", "--prefix=source/", "HEAD")
+
+
+def _maven_auth(source: dict[str, str]) -> httpx.BasicAuth | None:
+    username, password = source.get("username", ""), source.get("secret", "")
+    return httpx.BasicAuth(username, password) if username or password else None
+
+
+async def probe_maven(source: dict[str, str], coordinates: tuple[str, str, str] | None) -> int:
+    """Probe the repository root or verify a sample dependency using the artifact reader."""
+    if coordinates:
+        try:
+            await _maven(source, *coordinates, "pom", "")
+        except MavenResponseError as exc:
+            return exc.status
+        return 200
+    async with (
+        httpx.AsyncClient(auth=_maven_auth(source), follow_redirects=False, timeout=8) as client,
+        client.stream("GET", _url(source, "https") + "/") as response,
+    ):
+        return response.status_code
 
 
 async def _maven(
@@ -173,17 +212,14 @@ async def _maven(
     if len(filename) > 230:
         raise ToolException("Artifact filename is too long.")
     url = f"{_url(source, 'https')}/{group.replace('.', '/')}/{artifact}/{version}/{filename}"
-    username = source.get("username", "")
-    password = source.get("secret", "")
-    auth = httpx.BasicAuth(username, password) if username or password else None
     data = bytearray()
     async with (
         asyncio.timeout(60),
-        httpx.AsyncClient(auth=auth, follow_redirects=False) as client,
+        httpx.AsyncClient(auth=_maven_auth(source), follow_redirects=False) as client,
         client.stream("GET", url, headers={"Accept-Encoding": "identity"}) as response,
     ):
         if response.status_code != 200:
-            raise ToolException(f"Maven returned HTTP {response.status_code}.")
+            raise MavenResponseError(response.status_code)
         if response.headers.get("Content-Encoding", "identity").lower() != "identity":
             raise ToolException("Unexpected transfer encoding from the Maven repository.")
         async for block in response.aiter_raw(64 * 1024):
@@ -251,7 +287,9 @@ def build_artifact_tools(
         except (ValueError, OSError, httpx.HTTPError, TimeoutError):
             raise ToolException("Could not transfer Maven artifact into the workspace.") from None
 
-    tools = [StructuredTool.from_function(coroutine=list_artifact_sources, handle_tool_error=True)]
+    tools: list[BaseTool] = [
+        StructuredTool.from_function(coroutine=list_artifact_sources, handle_tool_error=True),
+    ]
     if any(item["kind"] == "git" for item in sources.values()):
         tools.append(StructuredTool.from_function(
             coroutine=fetch_git_snapshot, handle_tool_error=True,

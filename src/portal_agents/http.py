@@ -43,6 +43,7 @@ from corporate_kb.gigacode_runner import GigaCodeProcessCrashed, GigaCodeTimedOu
 from corporate_kb.mcp.servers import McpServerRegistry
 from portal_agents.artifacts import build_artifact_tools
 from portal_agents.checkpoint_cleanup import CheckpointBoundary
+from portal_agents.connection_setup import connection_setup_route, is_connection_input
 from portal_agents.connections import Connections, connection_routes
 from portal_agents.engine import run_turn
 from portal_agents.experience import ExperienceStore, StrategyPreferences, profile_key
@@ -498,6 +499,8 @@ def create_app(
         except ValidationError as exc:
             raise _input_422("chat", "Укажите чат и вопрос длиной от 1 до 16 000 знаков.",
                              exc) from None
+        if is_connection_input(turn.question):
+            raise HTTPException(422, "Для настройки и передачи ключей используйте /подключения.")
         profile = await asyncio.to_thread(profiles.load)
         if profile.provider == "api" and profile.warning:
             raise HTTPException(503, "Администратору нужно проверить настройки корпоративного API.")
@@ -712,6 +715,7 @@ def create_app(
         routes=[
             Route("/", index),
             *connection_routes(connections, manager_authorized, _mutation, _body),
+            connection_setup_route(connections, manager_authorized, _mutation, _body),
             Route("/api/resources", resources, methods=["GET"]),
             Route("/api/model", model_status, methods=["GET", "POST"]),
             Route("/api/model/settings", model_settings, methods=["GET", "PUT"]),

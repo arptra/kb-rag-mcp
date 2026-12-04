@@ -95,9 +95,16 @@ async def _discover(
         params = mcp_types.PaginatedRequestParams(cursor=page.nextCursor)
 
 
-async def discover_read_tools(url: str, token: str = "") -> list[str]:
+async def discover_read_tool_catalog(url: str, token: str = "") -> dict[str, bool]:
+    """Discover published candidates and indicate which explicitly declare read-only use."""
     async with asyncio.timeout(_MCP_TIMEOUT), _session(url, token) as session:
-        return sorted(await _discover(session, None))
+        found = await _discover(session, None)
+    return {name: bool(tool.annotations and tool.annotations.readOnlyHint is True)
+            for name, tool in found.items()}
+
+
+async def discover_read_tools(url: str, token: str = "") -> list[str]:
+    return sorted(await discover_read_tool_catalog(url, token))
 
 
 def _remote_tools(

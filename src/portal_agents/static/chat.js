@@ -5,8 +5,8 @@
   const question = $("question");
   const commandList = $("command-list");
   const commands = [
-    { name: "/подключения", alias: "/connections", description: "Открыть подключения", admin: true,
-      run: () => window.location.assign($("agent-connections").href) },
+    { name: "/подключения", alias: "/connections", description: "Настроить подключение в чате",
+      admin: true, run: startConnectionSetup },
     { name: "/новый", alias: "/new", description: "Начать новый чат", run: () => switchChat(null) },
     { name: "/ресурсы", alias: "/resources", description: "Песочницы и серверы MCP", run: openResources },
     { name: "/модель", alias: "/model", description: "Настройки модели", admin: true, run: openSettings },
@@ -53,6 +53,9 @@
   let pollTimer = null;
   let modelRequest = 0;
   let settingsRequest = null;
+  let connectionSetup = null;
+  const connectionCommand = /^\/(?:подключения|подклбчения|connections)(?:\s+([\s\S]*))?$/i;
+  const privateKey = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/;
 
   function newId() {
     if (crypto.randomUUID) return crypto.randomUUID();
@@ -110,7 +113,7 @@
   }
   function updateCommands() {
     const prefix = question.value.toLowerCase();
-    if (active || historyRequest || document.activeElement !== question ||
+    if (active || historyRequest || connectionSetup || document.activeElement !== question ||
         dismissedDraft === question.value || !/^\/[\p{L}]*$/u.test(prefix)) {
       hideCommands();
       return;
@@ -134,8 +137,9 @@
     commandList.hidden = false;
     selectCommand(Math.max(0, matches.indexOf(previous)));
   }
-  async function runCommand(command) {
+  async function runCommand(command, initial = "") {
     if (active || historyRequest) return;
+    const currentChat = chat;
     question.value = "";
     resize();
     notice();
@@ -144,7 +148,7 @@
         notice("Команду " + command.name + " может использовать администратор портала.");
         return;
       }
-      await command.run();
+      if (currentChat === chat) await command.run(initial);
     } catch (error) { notice(error.message); }
   }
   function resize() {
@@ -172,6 +176,7 @@
     active = null;
     historyRequest?.abort();
     historyRequest = null;
+    finishConnectionSetup();
     const existing = Boolean(next);
     chat = next || newId();
     if (!existing) chats.push({ id: chat, created: Date.now() });
@@ -211,6 +216,95 @@
     turn.row.insertBefore(details, turn.body);
     return { details, summary, steps };
   }
+
+  function setupMessage(text) {
+    const entry = message("assistant", text);
+    entry.row.querySelector(".role").textContent = "Подключения";
+    scrollDown();
+    return entry.body;
+  }
+
+  function finishConnectionSetup() {
+    if (!connectionSetup) return;
+    connectionSetup.turns.length = 0;
+    connectionSetup = null;
+    question.value = "";
+    question.maxLength = 16000;
+    question.placeholder = "Задайте вопрос или введите /";
+    question.removeAttribute("spellcheck");
+    question.removeAttribute("autocomplete");
+    $("connection-mode").hidden = true;
+  }
+
+  function startConnectionSetup(initial) {
+    finishConnectionSetup();
+    connectionSetup = {turns: [], expected: null};
+    question.placeholder = "Опишите подключение или вставьте конфигурацию";
+    question.maxLength = 100000;
+    question.spellcheck = false;
+    question.autocomplete = "off";
+    $("connection-mode").hidden = false;
+    resize();
+    question.focus();
+    if (initial) return submitConnection(initial);
+    setupMessage("Опишите, что подключить, или вставьте конфигурацию. "
+      + "Можно прислать адрес, ключ, токен и настройки по частям. "
+      + "Я уточню недостающее и проверю подключение.");
+  }
+
+  async function submitConnection(text) {
+    if (/^(?:\/отмена|\/выход|отмена|\/cancel)$/i.test(text)) {
+      finishConnectionSetup();
+      setupMessage("Настройка закрыта.");
+      resize();
+      return;
+    }
+    const draft = connectionSetup;
+    if (draft.turns.length === 16) {
+      finishConnectionSetup();
+      setupMessage("Лимит сообщений настройки достигнут. Начните заново через /подключения.");
+      resize();
+      return;
+    }
+    draft.turns.push({text, expected: draft.expected});
+    const controller = new AbortController();
+    active = controller;
+    question.value = "";
+    notice();
+    resize();
+    const status = setupMessage("Разбираю данные и проверяю подключение…");
+    try {
+      const response = await request("api/connections/setup", {
+        method: "POST", headers: await adminHeaders(), signal: controller.signal,
+        body: JSON.stringify({turns: draft.turns}),
+      });
+      const progress = await response.json();
+      if (draft !== connectionSetup) return;
+      status.textContent = progress.text;
+      draft.expected = progress.expected;
+      if (!draft.expected) finishConnectionSetup();
+    } catch (error) {
+      if (draft !== connectionSetup) return;
+      if (error.status === 401 || error.status === 403) {
+        finishConnectionSetup();
+        status.textContent = "Для настройки общих подключений войдите как администратор.";
+      } else if (error.status === 413) {
+        draft.turns.pop();
+        status.textContent = "Слишком большой объём данных. Пришлите меньший фрагмент.";
+      } else {
+        status.textContent = controller.signal.aborted
+          ? "Проверка остановлена. Напишите «повтори» или /отмена."
+          : "Проверка прервалась. Напишите «повтори» или /отмена.";
+      }
+    } finally {
+      if (active === controller) {
+        active = null;
+        resize();
+        question.focus();
+        scrollDown();
+      }
+    }
+  }
   async function consume(response, apply) {
     if (!response.body) throw new Error("Браузер не получил поток ответа.");
     const reader = response.body.getReader();
@@ -235,6 +329,10 @@
   async function submit() {
     const text = question.value.trim();
     if (!text || active || historyRequest) return;
+    const setup = text.match(connectionCommand);
+    if (setup) return runCommand(commands[0], setup[1]?.trim());
+    if (connectionSetup) return submitConnection(text);
+    if (privateKey.test(text)) return runCommand(commands[0], text);
     const exact = commands.find(c => [c.name, c.alias].includes(text.toLowerCase()));
     const command = matches[highlighted] || exact;
     if (command) return runCommand(command);
@@ -653,7 +751,9 @@
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") for (const panel of document.querySelectorAll(".popover[open]")) panel.open = false;
   });
-  window.addEventListener("pagehide", () => { active?.abort(); historyRequest?.abort(); clearTimeout(pollTimer); });
+  window.addEventListener("pagehide", () => {
+    active?.abort(); historyRequest?.abort(); clearTimeout(pollTimer); finishConnectionSetup();
+  });
   switchChat(chat);
   modelStatus();
 })();

@@ -62,6 +62,10 @@ class Source(_Input):
     known_hosts: str | None = Field(default=None, max_length=32768, repr=False)
 
 
+class ConnectionChanged(ValueError):
+    """The publication changed during verification."""
+
+
 def _endpoint(url: str, schemes: set[str], *, ssh: bool = False) -> None:
     try:
         parts = urlsplit(url)
@@ -73,6 +77,26 @@ def _endpoint(url: str, schemes: set[str], *, ssh: bool = False) -> None:
         valid = False
     if not valid:
         raise ValueError("Укажите полный адрес сервиса без пароля и параметров.")
+
+
+def source_config(draft: Source, old: dict[str, Any]) -> dict[str, str]:
+    reuse = all(old.get(k) == getattr(draft, k) for k in ("kind", "url", "username"))
+    secret = draft.secret if draft.secret is not None else old.get("secret", "") if reuse else ""
+    hosts = (draft.known_hosts if draft.known_hosts is not None else
+             old.get("known_hosts", "") if reuse else "")
+    if draft.kind == "maven" and bool(draft.username) != bool(secret):
+        raise ValueError("Для закрытого репозитория нужны логин и пароль.")
+    source = {"kind": draft.kind, "url": draft.url, "username": draft.username,
+              "secret": secret or "", "known_hosts": hosts or ""}
+    validate_artifact_source(source)
+    return source
+
+
+def validate_token(url: str, token: str) -> None:
+    if token:
+        _endpoint(url, {"https"})
+        if not token.isascii() or any(ord(ch) < 33 or ord(ch) >= 127 for ch in token):
+            raise ValueError("Проверьте формат токена MCP.")
 
 
 class Connections:
@@ -93,10 +117,15 @@ class Connections:
             return {key: {**json.loads(data), "revision": rev}
                     for key, data, rev in db.execute("SELECT id,data,revision FROM connections")}
 
-    def change(self, key: str, edit: Callable[[dict[str, Any]], dict[str, Any] | None]) -> None:
+    def change(
+        self, key: str, edit: Callable[[dict[str, Any]], dict[str, Any] | None], *,
+        expected_revision: str | None = None,
+    ) -> None:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT data FROM connections WHERE id=?", (key,)).fetchone()
+            row = db.execute("SELECT data,revision FROM connections WHERE id=?", (key,)).fetchone()
+            if expected_revision is not None and (row[1] if row else "") != expected_revision:
+                raise ConnectionChanged("Подключение изменилось во время проверки.")
             old = json.loads(row[0]) if row else {}
             updated = edit(old)
             if updated == old:
@@ -144,19 +173,7 @@ class Connections:
                 if key.startswith("source:")}
 
     def save_source(self, key: str, draft: Source) -> None:
-        def update(old: dict[str, Any]) -> dict[str, Any]:
-            reuse = all(old.get(k) == getattr(draft, k) for k in ("kind", "url", "username"))
-            previous_secret = old.get("secret", "") if reuse else ""
-            secret = draft.secret if draft.secret is not None else previous_secret
-            hosts = (draft.known_hosts if draft.known_hosts is not None else
-                     old.get("known_hosts", "") if reuse else "")
-            if draft.kind == "maven" and bool(draft.username) != bool(secret):
-                raise ValueError("Для закрытого репозитория нужны логин и пароль.")
-            source = {"kind": draft.kind, "url": draft.url, "username": draft.username,
-                      "secret": secret or "", "known_hosts": hosts or ""}
-            validate_artifact_source(source)
-            return source
-        self.change("source:" + key, update)
+        self.change("source:" + key, lambda old: source_config(draft, old))
 
 
 async def _images() -> list[str]:
@@ -241,12 +258,6 @@ def connection_routes(
         definition = McpServerDefinition(**draft.model_dump())
         added = await asyncio.to_thread(registry().add, definition)
         return {"id": added.id}
-
-    def validate_token(url: str, token: str) -> None:
-        if token:
-            _endpoint(url, {"https"})
-            if not token.isascii() or any(ord(ch) < 33 or ord(ch) >= 127 for ch in token):
-                raise ValueError("Проверьте формат токена MCP.")
 
     async def discover(request: Request) -> dict[str, Any]:
         server = registry().get(request.path_params["key"])

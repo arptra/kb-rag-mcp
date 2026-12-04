@@ -62,6 +62,8 @@ async def test_clone_uses_real_read_only_git_protocol_with_pinned_ssh_args(tmp_p
     monkeypatch.setenv("GIT_CONFIG_COUNT", "10")
     sources = {"project": {"kind": "git", "url": "ssh://host/team/repo.git", "username": "git",
                             "secret": "test-key", "known_hosts": "test-host-key"}}
+    await artifacts.probe_git(sources["project"])
+    assert "git-upload-pack" in log.read_text()
     tools, room = make_tools(sources)
     assert await tools["list_artifact_sources"].ainvoke({}) == [{"id": "project", "kind": "git"}]
     path = await tools["fetch_git_snapshot"].ainvoke({"source_id": "project", "ref": "main"})
