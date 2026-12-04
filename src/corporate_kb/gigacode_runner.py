@@ -1166,7 +1166,7 @@ class GigaCodeRunner:
         if {"content", "tool_calls"} & payload.keys():
             return payload
         # A compact read is a model response. The graph validates and dispatches it later.
-        if (payload.keys() in ({"tool", "args"}, {"clarify"}, {"defer"})
+        if (payload.keys() in ({"tool", "args"}, {"clarify"}, {"defer"}, {"chat_answer"})
                 or ("answer" in payload and payload.keys() <= {
                     "answer", "source", "sources", "citation", "citations",
                 })):

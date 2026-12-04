@@ -198,6 +198,8 @@ def build_tools(
     mcp_read_tools: Mapping[str, Sequence[str]] | None = None,
     mcp_credential: Callable[[str, str], str] | None = None,
     workspace: tuple[str, str] | None = None,
+    agent_status: Mapping[str, bool] | None = None,
+    index_priority: Mapping[str, int] | None = None,
 ) -> list[BaseTool]:
     """Bind the actual caller's grants; constructing the catalog never opens a source."""
     scope = frozenset(index_ids) if index_ids is not None else None
@@ -221,10 +223,20 @@ def build_tools(
         await _require(authorize)
         rows = await asyncio.to_thread(catalog.index_directory)
         await _require(authorize)
-        return [row for row in rows if scope is None or row["id"] in scope]
+        visible = [row for row in rows if scope is None or row["id"] in scope]
+        if index_priority:
+            visible.sort(key=lambda row: index_priority.get(row["id"], 0))
+        return visible
 
-    async def list_connections(kind: ConnectionKind = "all") -> dict[str, Any]:
-        """List this chat's published Docker sandboxes, MCP servers and approved MCP tool names."""
+    async def list_connections(
+        kind: Literal["all", "workspaces", "mcp", "agent"] = "all",
+    ) -> dict[str, Any]:
+        """List sandboxes and MCP tools. Use kind=agent to check memory and capabilities."""
+        if kind == "agent":
+            await _require(authorize)
+            return {**(agent_status or {}), "knowledge_indexes": len(scope or ()),
+                    "docker_workspace_published": workspace is not None,
+                    "mcp_servers_published": len(mcp_read_tools or {})}
         return await connection_inventory(kind, authorize=authorize, workspace=workspace,
                                           mcp_servers=mcp_servers, mcp_read_tools=mcp_read_tools)
 

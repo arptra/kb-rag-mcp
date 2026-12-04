@@ -260,12 +260,13 @@
       const stick = nearEnd();
       if (item.event === "start") timeline.summary.textContent = "Запрос принят";
       if (item.event === "waiting") return;
-      if (["tool_start", "tool_end", "model", "model_retry", "model_recovering"].includes(item.event)) {
+      if (["tool_start", "tool_end", "model", "model_retry", "model_recovering", "memory"].includes(item.event)) {
         let status;
         if (item.event === "model_recovering" || item.event === "model_retry") {
           status = item.text;
           if (item.event === "model_recovering" || $("model-label").textContent === "GigaCode") modelStatus();
         } else if (item.event === "model") status = item.text || "Обращение к модели";
+        else if (item.event === "memory") status = item.text;
         else {
           const name = tools[item.text] || item.text;
           status = (item.event === "tool_start" ? "Выполняется · " : "Завершено · ") + name;

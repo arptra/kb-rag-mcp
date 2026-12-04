@@ -55,6 +55,7 @@ from portal_agents.model_errors import (
     model_policy_refusal,
 )
 from portal_agents.model_settings import ModelProfile, ModelSettingsStore, ModelSettingsUpdate
+from portal_agents.research_memory import ResearchMemory, research_memory
 from portal_agents.research_probe import research_events
 from portal_agents.tools import Authorize, build_tools, connection_inventory
 from portal_agents.workspace import OfflineWorkspace
@@ -74,6 +75,7 @@ class Turn(BaseModel):
 
 class _Grants(BaseModel):
     indexes: frozenset[str]
+    index_revisions: dict[str, str] = Field(default_factory=dict, exclude=True)
     graph: bool
     servers: list[tuple[str, str, list[str]]]
     workspace: str | None
@@ -87,6 +89,13 @@ class _Grants(BaseModel):
     @property
     def mcp_read_tools(self) -> dict[str, list[str]]:
         return {server: names for server, _, names in self.servers}
+
+    def research_scope(self) -> str:
+        return json.dumps(
+            (self.index_revisions, self.graph, self.servers,
+             {k: v for k, v in self.connection_revisions.items() if k.startswith("mcp:")}),
+            sort_keys=True,
+        )
 
     def includes(self, previous: _Grants) -> bool:
         if not previous.connection_revisions.items() <= self.connection_revisions.items():
@@ -255,6 +264,7 @@ def create_app(
         async with (
             AsyncSqliteSaver.from_conn_string(str(path)) as saver,
             aiosqlite.connect(settings.agents_state_dir / "chats.sqlite3") as transcript,
+            research_memory(settings.agents_state_dir / "research-memory.sqlite3") as memory,
         ):
             await saver.setup()
             await transcript.execute("BEGIN IMMEDIATE")
@@ -273,6 +283,7 @@ def create_app(
             await transcript.commit()
             app.state.checkpoints = saver
             app.state.transcript = transcript
+            app.state.research_memory = memory
             yield
 
     async def account(request: Request) -> str:
@@ -285,10 +296,13 @@ def create_app(
         graph = bool(authorize_graph and await authorize_graph(request))
         # These are local directory entries. Discovery and searches are SDK tools,
         # invoked only when the model asks. Bind private checkpoints to current grants.
-        indexes = frozenset(item["id"] for item in catalog.index_directory())
+        index_revisions = {
+            item["id"]: item.get("revision", "") for item in catalog.index_directory()
+        }
         workspace, servers, revisions = await asyncio.to_thread(connections.snapshot)
         return _Grants(
-            indexes=indexes, graph=graph, workspace=workspace["image"] or None,
+            indexes=frozenset(index_revisions), index_revisions=index_revisions,
+            graph=graph, workspace=workspace["image"] or None,
             workspace_name=workspace["name"],
             servers=sorted((s["id"], s["url"], sorted(s["tools"])) for s in servers),
             connection_revisions=revisions,
@@ -537,6 +551,17 @@ def create_app(
                         (key, owner_chat),
                     )
                     await db.commit()
+                    memory: ResearchMemory | None = request.app.state.research_memory
+                    research_scope = grants.research_scope()
+                    observations: list[dict[str, str]] | None = [] if memory is not None else None
+                    hints: list[dict[str, str]] = []
+                    if memory is not None:
+                        try:
+                            hints = await memory.recall(research_scope, turn.question)
+                        except sqlite3.Error:
+                            _LOG.warning("Shared agent research memory could not be read")
+                    if hints:
+                        await report("memory", "Нашли полезные направления в общей памяти")
                     stage = "tools"
                     tools = build_tools(
                         catalog,
@@ -547,6 +572,13 @@ def create_app(
                         mcp_read_tools=grants.mcp_read_tools,
                         mcp_credential=connections.token,
                         workspace=grants.workspace_info,
+                        agent_status={
+                            "private_chat_history": True, "has_previous_turns": bool(last),
+                            "shared_research_memory": memory is not None,
+                            "service_graph_published": grants.graph,
+                        },
+                        index_priority={hint["index_id"]: -1 if hint["result"] == "data" else 1
+                                        for hint in hints if "index_id" in hint},
                     )
                     if workspace:
                         tools.extend((workspace.tool(), workspace.gradle_tool()))
@@ -576,6 +608,8 @@ def create_app(
                             prefer_chat_reads=preferences.prefer_chat_reads,
                             larger_read_answer=preferences.larger_read_answer,
                             experience=outcomes,
+                            research_hints=hints,
+                            research_observations=observations,
                         )
                     stage = "publish"
                     saved = await saver.aget_tuple({"configurable": {"thread_id": key}})
@@ -595,6 +629,12 @@ def create_app(
                         ),
                     )
                     await db.commit()
+                    if memory is not None and observations:
+                        try:
+                            if await memory.remember(research_scope, turn.question, observations):
+                                await report("memory", "Запомнили результаты проверки источников")
+                        except sqlite3.Error:
+                            _LOG.warning("Shared agent research memory could not be saved")
                     await report("answer", answer)
                 except Exception as exc:
                     if model_policy_refusal(exc):
