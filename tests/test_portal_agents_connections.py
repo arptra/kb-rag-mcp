@@ -22,7 +22,7 @@ from test_portal_agents_engine import Model, call
 
 from corporate_kb.mcp.http_server import create_http_app
 from corporate_kb.mcp.servers import McpServerDefinition, McpServerRegistry
-from portal_agents import connection_setup, connections, http
+from portal_agents import artifacts, connection_setup, connections, http
 
 ADMIN = {"X-KB-Admin-Password": "separate-test-admin-password"}
 READER = {"Authorization": "Bearer portal-test-reader-of-sufficient-length"}
@@ -210,6 +210,98 @@ async def test_chat_setup_rechecks_mcp_tools_before_publishing_user_selection(po
         assert (await client.get(ROOT, headers=ADMIN)).json()["servers"][0]["tools"] == [
             "search_builds",
         ]
+
+
+@pytest.mark.parametrize("compact", [False, True])
+async def test_chat_publishes_one_git_profile_then_reads_distinct_repositories(
+    portal, monkeypatch, compact,
+):
+    key = Ed25519PrivateKey.generate().private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH,
+        serialization.NoEncryption(),
+    ).decode()
+    host = Ed25519PrivateKey.generate().public_key().public_bytes(
+        serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH,
+    ).decode()
+    probe = AsyncMock()
+    monkeypatch.setattr(connection_setup, "probe_git", probe)
+    monkeypatch.setattr(connections, "_images", AsyncMock(return_value=["gradle:8"]))
+    monkeypatch.setattr(connections, "_check_workspace", AsyncMock())
+    turns = []
+    root = "ssh://deploy@git.test/team/"
+    async with browser(portal) as client:
+        assert (await setup_turn(client, turns, f"Git для группы репозиториев {root}"))[
+            "expected"
+        ] == "secret"
+        assert (await setup_turn(client, turns, key))["expected"] == "known_hosts"
+        assert (await setup_turn(client, turns, "git.test " + host))["expected"] == "repository_url"
+        assert (await setup_turn(client, turns, "ssh://git.test/other/one.git"))[
+            "expected"
+        ] == "repository_url"
+        probe.assert_not_awaited()
+        assert (await setup_turn(client, turns, root + "one.git"))["expected"] is None
+        probe.assert_awaited_once()
+        assert (await client.put(ROOT + "/workspace", headers=ADMIN, json={
+            "name": "Gradle", "image": "gradle:8",
+        })).status_code == 200
+
+    snapshot = AsyncMock(return_value=b"snapshot")
+    monkeypatch.setattr(artifacts, "_snapshot", snapshot)
+    monkeypatch.setattr(http.OfflineWorkspace, "put_file", AsyncMock(return_value="/tmp/repo.tar"))
+
+    @asynccontextmanager
+    async def model(*args, **kwargs):
+        def decide(messages, names):
+            last = messages[-1]
+            if not names:
+                frame = json.loads(last.text)
+                assert "fetch_git_snapshot" in {tool["name"] for tool in frame["available_tools"]}
+                if frame["observations"]:
+                    assert frame["observations"][-1]["result"] == "/tmp/repo.tar"
+                    return AIMessage(content='{"answer":"Repository loaded."}')
+                return AIMessage(content=json.dumps({
+                    "tool": "fetch_git_snapshot", "args": {"repository_url": frame["question"]},
+                }))
+            if isinstance(last, HumanMessage):
+                assert "fetch_git_snapshot" in names
+                return call("fetch_git_snapshot", repository_url=last.text)
+            assert isinstance(last, ToolMessage) and last.text == "/tmp/repo.tar"
+            return AIMessage(content="Repository loaded.")
+
+        yield Model(respond=decide, metadata={"portal_chat_reads_first": compact})
+
+    monkeypatch.setattr(http, "create_model", model)
+    async with browser(portal) as client:
+        info = (await client.get(ROOT, headers=ADMIN)).json()
+        assert len(info["sources"]) == 1
+        assert info["sources"][0]["scope"] == "prefix" and info["sources"][0]["url"] == root
+        assert "PRIVATE KEY" not in repr(info)
+        for repo in ("ssh://git.test/team/one.git", "ssh://git.test/team/two.git"):
+            result = await client.post("/agents/api/chat", headers=READER, json={
+                "chat": str(uuid4()), "question": repo,
+            })
+            assert json.loads(result.text.splitlines()[-1])["text"] == "Repository loaded."
+    used = [call.args[0] for call in snapshot.await_args_list]
+    assert [entry["url"] for entry in used] == [root + "one.git", root + "two.git"]
+    assert len({entry["secret"] for entry in used}) == 1
+
+
+def test_promoting_exact_repository_keeps_its_default_and_existing_credentials(monkeypatch):
+    seen = []
+    monkeypatch.setattr(connections, "validate_artifact_source", seen.append)
+    old = {"kind": "git", "url": "ssh://deploy@git.test/team/old.git", "username": "",
+           "secret": "saved-test-key", "known_hosts": "saved-test-host"}
+    draft = connections.Source(kind="git", url="ssh://deploy@git.test/team/", scope="prefix")
+    shared = connections.source_config(draft, old)
+    assert shared["default_repository"] == old["url"]
+    assert shared["secret"] == old["secret"] and shared["known_hosts"] == old["known_hosts"]
+    assert artifacts.repository_for(shared)["url"] == old["url"]
+    assert artifacts.repository_for(shared, "ssh://git.test/team/new.git")["url"] == (
+        "ssh://deploy@git.test/team/new.git"
+    )
+    other_host = draft.model_copy(update={"url": "ssh://deploy@other.test/team/"})
+    unrelated = connections.source_config(other_host, old)
+    assert not unrelated["secret"] and "default_repository" not in unrelated
 
 
 async def test_admin_workspace_and_sources_remain_scoped_and_persist_across_restart(

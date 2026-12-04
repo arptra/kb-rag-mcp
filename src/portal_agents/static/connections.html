@@ -74,7 +74,8 @@
       <fieldset class="form-fields">
         <label>Идентификатор<input id="source-id" maxlength="63" pattern="[a-z0-9][a-z0-9\-]*" title="Строчные латинские буквы, цифры и дефисы" required placeholder="payments-service" spellcheck="false"></label>
         <label>Тип источника<select id="source-kind"><option value="git">Код Gradle-проекта · Git по SSH</option><option value="maven">Зависимости Gradle · HTTPS</option></select></label>
-        <label>Адрес репозитория<input id="source-url" maxlength="2048" required spellcheck="false"></label>
+        <label>Область доступа<select id="source-scope"><option value="repository">Один репозиторий</option><option value="prefix">Хост или группа репозиториев</option></select></label>
+        <label><span id="source-url-label">Адрес репозитория</span><input id="source-url" maxlength="2048" required spellcheck="false"></label>
         <fieldset id="git-fields" class="form-fields">
           <label>Закрытый ключ SSH <small id="ssh-state"></small><input id="ssh-key" type="file"></label>
           <label>Проверенные ключи хоста (known_hosts)<textarea id="known-hosts" maxlength="32768" rows="2" spellcheck="false" placeholder="git.company.ru ssh-ed25519 …"></textarea></label>

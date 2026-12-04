@@ -25,6 +25,7 @@ KNOWLEDGE_TOOLS = frozenset({
 })
 READ_TOOLS = KNOWLEDGE_TOOLS | {
     "list_connections", "list_environment_tools", "call_environment_tool", "list_artifact_sources",
+    "fetch_git_snapshot", "fetch_maven_artifact",
 }
 READ_CALL_PREFIX = "portal_read_"
 _INSTRUCTIONS = (

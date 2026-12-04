@@ -82,6 +82,70 @@ async def test_clone_uses_real_read_only_git_protocol_with_pinned_ssh_args(tmp_p
     assert "fetch_maven_artifact" not in tools
 
 
+async def test_git_profiles_reuse_the_key_only_inside_their_url_scope(monkeypatch):
+    profile = {"kind": "git", "scope": "prefix", "url": "ssh://deploy@git.test/team/",
+               "secret": "test-key", "known_hosts": "test-host-key"}
+    snapshot = AsyncMock(return_value=b"tar")
+    monkeypatch.setattr(artifacts, "_snapshot", snapshot)
+    tools, room = make_tools({"team": profile})
+    clone = tools["fetch_git_snapshot"]
+    assert await tools["list_artifact_sources"].ainvoke({}) == [
+        {"id": "team", "kind": "git", "scope_url": profile["url"]},
+    ]
+    for project in ("payments", "registry"):
+        assert await clone.ainvoke({"repository_url": f"ssh://git.test/team/{project}.git"}) == (
+            room.put_file.return_value
+        )
+    targets = [call.args[0] for call in snapshot.await_args_list]
+    assert [target["url"] for target in targets] == [
+        "ssh://deploy@git.test/team/payments.git", "ssh://deploy@git.test/team/registry.git",
+    ]
+    assert {target["secret"] for target in targets} == {"test-key"}
+    assert room.put_file.await_count == 2
+    for url in (
+        "ssh://git.other/team/a.git", "ssh://git.test:222/team/a.git",
+        "ssh://other@git.test/team/a.git", "https://git.test/team/a.git",
+        "ssh://git.test/team-other/a.git", "ssh://git.test/team/../other/a.git",
+        "ssh://git.test/team/%2e%2e/other/a.git", "ssh://git.test/team//nested/a.git",
+    ):
+        error = await clone.ainvoke({"source_id": "team", "repository_url": url})
+        assert isinstance(error, str) and error != room.put_file.return_value
+    assert snapshot.await_count == 2
+
+
+async def test_matching_profile_prefers_exact_then_longest_scope(monkeypatch):
+    root = {"kind": "git", "scope": "prefix", "url": "ssh://git@git.test/", "secret": "root"}
+    group = {**root, "url": "ssh://git@git.test/team/", "secret": "group"}
+    exact = {**root, "scope": "repository", "url": "ssh://git@git.test/team/app", "secret": "app"}
+    snapshot = AsyncMock(return_value=b"tar")
+    monkeypatch.setattr(artifacts, "_snapshot", snapshot)
+    tools, _ = make_tools({"root": root, "group": group, "app": exact})
+    for url in (exact["url"], "ssh://git@git.test/team/other", "ssh://git@git.test/misc/tool"):
+        await tools["fetch_git_snapshot"].ainvoke({"repository_url": url})
+    assert [call.args[0]["secret"] for call in snapshot.await_args_list] == ["app", "group", "root"]
+
+
+async def test_maven_profile_reuses_login_for_matching_repositories(monkeypatch):
+    profile = {"kind": "maven", "scope": "prefix", "url": "https://nexus.test/repository/",
+               "username": "builder", "secret": "test-password"}
+    download = AsyncMock(return_value=("lib-1.jar", b"jar"))
+    monkeypatch.setattr(artifacts, "_maven", download)
+    tools, room = make_tools({"nexus": profile})
+    fetch = tools["fetch_maven_artifact"]
+    coordinates = {"group": "test.example", "artifact": "lib", "version": "1"}
+    for repo in ("releases", "staging"):
+        await fetch.ainvoke({**coordinates, "repository_url": profile["url"] + repo})
+    targets = [call.args[0] for call in download.await_args_list]
+    assert [target["url"] for target in targets] == [
+        profile["url"] + "releases", profile["url"] + "staging",
+    ]
+    assert {target["secret"] for target in targets} == {"test-password"}
+    assert len({call.args[0] for call in room.put_dependency.await_args_list}) == 2
+    for url in ("https://nexus.test/repository-other/libs", "https://nexus.test/repository/%2F.."):
+        await fetch.ainvoke({**coordinates, "repository_url": url})
+    assert download.await_count == 2
+
+
 class Body(httpx.AsyncByteStream):
     async def __aiter__(self):
         yield b"jar-data"

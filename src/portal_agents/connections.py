@@ -14,6 +14,7 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from langchain_core.tools import ToolException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
@@ -22,7 +23,7 @@ from starlette.routing import Route
 
 from corporate_kb.config import Settings
 from corporate_kb.mcp.servers import McpServerDefinition, McpServerRegistry
-from portal_agents.artifacts import validate_artifact_source
+from portal_agents.artifacts import repository_for, validate_artifact_source
 from portal_agents.tools import discover_read_tools
 from portal_agents.workspace import OfflineWorkspace, _docker
 
@@ -57,6 +58,7 @@ class Publication(Token):
 class Source(_Input):
     kind: Literal["git", "maven"]
     url: str = Field(max_length=2048)
+    scope: Literal["repository", "prefix"] | None = None
     username: str = Field(default="", max_length=200)
     secret: str | None = Field(default=None, max_length=65536, repr=False)
     known_hosts: str | None = Field(default=None, max_length=32768, repr=False)
@@ -81,13 +83,28 @@ def _endpoint(url: str, schemes: set[str], *, ssh: bool = False) -> None:
 
 def source_config(draft: Source, old: dict[str, Any]) -> dict[str, str]:
     reuse = all(old.get(k) == getattr(draft, k) for k in ("kind", "url", "username"))
+    scope = draft.scope or old.get("scope", "repository")
+    source = {"kind": draft.kind, "url": draft.url, "username": draft.username}
+    if scope == "prefix":
+        source["scope"] = scope
+        if reuse and old.get("default_repository"):
+            source["default_repository"] = old["default_repository"]
+        if (old.get("kind") == draft.kind and old.get("username") == draft.username
+                and old.get("scope") != "prefix"):
+            # An explicit promotion keeps the existing source ID and exact default.
+            try:
+                repository_for(source, old["url"])
+            except (ToolException, ValueError):
+                pass
+            else:
+                source["default_repository"] = old["url"]
+                reuse = True
     secret = draft.secret if draft.secret is not None else old.get("secret", "") if reuse else ""
     hosts = (draft.known_hosts if draft.known_hosts is not None else
              old.get("known_hosts", "") if reuse else "")
     if draft.kind == "maven" and bool(draft.username) != bool(secret):
         raise ValueError("Для закрытого репозитория нужны логин и пароль.")
-    source = {"kind": draft.kind, "url": draft.url, "username": draft.username,
-              "secret": secret or "", "known_hosts": hosts or ""}
+    source.update(secret=secret or "", known_hosts=hosts or "")
     validate_artifact_source(source)
     return source
 
@@ -220,7 +237,8 @@ def connection_routes(
     async def overview(_: Request) -> dict[str, Any]:
         rows = await asyncio.to_thread(store.rows)
         sources = [{"id": key.removeprefix("source:"), "kind": row["kind"], "url": row["url"],
-                    "username": row["username"], "has_secret": bool(row["secret"])}
+                    "username": row["username"], "has_secret": bool(row["secret"]),
+                    **({"scope": "prefix"} if row.get("scope") == "prefix" else {})}
                    for key, row in rows.items() if key.startswith("source:")]
         return {"workspace": store.workspace(rows), "servers": store.servers(rows),
                 "sources": sources}

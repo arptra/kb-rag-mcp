@@ -78,7 +78,8 @@
     resourceList("servers", info.servers, "Серверы MCP ещё не добавлены.",
       item => [item.name, item.url + " · Опубликовано инструментов: " + item.tools.length], openServer);
     resourceList("sources", info.sources, "Репозитории ещё не подключены.",
-      item => [item.id, (item.kind === "git" ? "Gradle-проект" : "Зависимости Gradle") + " · " + item.url], openSource);
+      item => [item.id, (item.scope === "prefix" ? "Профиль " + (item.kind === "git" ? "Git" : "Maven")
+        : item.kind === "git" ? "Gradle-проект" : "Зависимости Gradle") + " · " + item.url], openSource);
     $("panels").hidden = false;
     status("page-status", "");
   }
@@ -203,9 +204,13 @@
 
   function sourceFields() {
     const git = $("source-kind").value === "git";
+    const profile = $("source-scope").value === "prefix";
     $("git-fields").hidden = $("git-fields").disabled = !git;
     $("maven-fields").hidden = $("maven-fields").disabled = git;
-    $("source-url").placeholder = git ? "ssh://git@git.company.ru/payments/api.git" : "https://packages.company.ru/repository/releases/";
+    $("source-url-label").textContent = profile ? "Адрес хоста или группы" : "Адрес репозитория";
+    $("source-url").placeholder = git
+      ? (profile ? "ssh://git@git.company.ru/payments/" : "ssh://git@git.company.ru/payments/api.git")
+      : (profile ? "https://packages.company.ru/repository/" : "https://packages.company.ru/repository/releases/");
     $("ssh-state").textContent = source?.kind === "git" && source.has_secret ? "Сохранён" : "";
     $("password-state").textContent = source?.kind === "maven" && source.has_secret ? "Сохранён" : "";
   }
@@ -217,6 +222,7 @@
     $("source-id").value = item?.id || "";
     $("source-id").readOnly = !!item;
     $("source-kind").value = item?.kind || "git";
+    $("source-scope").value = item?.scope || "repository";
     $("source-url").value = item?.url || "";
     $("source-user").value = item?.username || "";
     $("source-retain").hidden = !item;
@@ -227,6 +233,7 @@
     $("source-dialog").showModal();
   }
   $("source-kind").addEventListener("change", sourceFields);
+  $("source-scope").addEventListener("change", sourceFields);
   $("add-source").addEventListener("click", () => openSource(null));
   $("source-form").addEventListener("submit", async event => {
     event.preventDefault();
@@ -236,7 +243,8 @@
     try {
       const id = $("source-id").value.trim();
       if (!source && sourceIds.has(id)) throw new Error("Такой идентификатор уже занят. Чтобы изменить подключение, откройте его из списка.");
-      const data = {kind:$("source-kind").value, url:$("source-url").value.trim()};
+      const data = {kind:$("source-kind").value, url:$("source-url").value.trim(),
+        scope:$("source-scope").value};
       if (data.kind === "git") {
         const file = $("ssh-key").files[0];
         if (file) {

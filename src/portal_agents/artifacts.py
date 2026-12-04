@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import re
 import shlex
@@ -25,6 +26,7 @@ from portal_agents.workspace import OfflineWorkspace
 _LIMIT = 32 * 1024 * 1024
 _COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_+.-]{0,127}")
 _BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,190}")
+_HOST = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9.-]*|\[[a-fA-F0-9:]+\])(?::\d{1,5})?")
 
 
 class MavenResponseError(ToolException):
@@ -44,15 +46,75 @@ def _url(source: dict[str, str], scheme: str) -> str:
         if endpoint.username is not None:
             raise ToolException("Use separate credentials for Maven.")
         return url
-    if not re.fullmatch(r"/[A-Za-z0-9._/-]+", endpoint.path) or ".." in endpoint.path.split("/"):
+    if not (source.get("scope") == "prefix" and not endpoint.path) and (
+        not re.fullmatch(r"/[A-Za-z0-9._/-]+", endpoint.path) or ".." in endpoint.path.split("/")
+    ):
         raise ToolException("Invalid Git repository path.")
     username = endpoint.username or source.get("username") or "git"
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", username):
         raise ToolException("Invalid Git SSH username.")
     netloc = endpoint.netloc.rsplit("@", 1)[-1]
-    if not re.fullmatch(r"(?:[A-Za-z0-9][A-Za-z0-9.-]*|\[[a-fA-F0-9:]+\])(?::\d{1,5})?", netloc):
+    if not _HOST.fullmatch(netloc):
         raise ToolException("Invalid Git SSH host.")
     return f"ssh://{username}@{netloc}{endpoint.path}"
+
+
+def _scope_address(source: dict[str, str]) -> tuple[tuple[str, str, int, str], str]:
+    is_git = source["kind"] == "git"
+    url = _url(source, "ssh" if is_git else "https")
+    parsed = urlsplit(url)
+    if (not _HOST.fullmatch(parsed.netloc.rsplit("@", 1)[-1])
+            or not re.fullmatch(r"(?:/[A-Za-z0-9._-]+)*", parsed.path)
+            or any(part in {".", ".."} for part in parsed.path.split("/"))):
+        raise ToolException("Use an unambiguous repository URL without encoded or relative paths.")
+    origin = (parsed.scheme, parsed.hostname or "", parsed.port or (22 if is_git else 443),
+              parsed.username or "")
+    return origin, parsed.path
+
+
+def repository_for(source: dict[str, str], repository_url: str = "") -> dict[str, str]:
+    """Resolve a URL without using credentials outside the published repository scope."""
+    scoped = source.get("scope") == "prefix"
+    if not repository_url and not scoped:
+        return source
+    address = repository_url or source.get("default_repository", "")
+    if not address:
+        raise ToolException("Supply the concrete repository_url for this connection profile.")
+    if len(address) > 2048:
+        raise ToolException("The repository URL is too long.")
+    origin, root = _scope_address(source)
+    target = {**source, "url": address, "scope": "repository"}
+    if source["kind"] == "git":
+        target["username"] = origin[3]
+    target_origin, path = _scope_address(target)
+    if (origin != target_origin
+            or (path != root and not (scoped and path.startswith(root + "/")))):
+        raise ToolException("The repository URL is outside the published connection scope.")
+    target["url"] = _url(target, origin[0])
+    return target
+
+
+def find_repository(
+    sources: dict[str, dict[str, str]], kind: str, repository_url: str,
+) -> tuple[str, dict[str, str]]:
+    """Prefer an exact publication, then the longest matching path prefix."""
+    matches = []
+    for key, source in sources.items():
+        if source["kind"] != kind:
+            continue
+        try:
+            target = repository_for(source, repository_url)
+        except (ValueError, ToolException):
+            continue
+        rank = (source.get("scope") != "prefix", len(urlsplit(source["url"]).path.rstrip("/")))
+        matches.append((rank, key, target))
+    if not matches:
+        raise ToolException("No published connection covers this repository URL.")
+    matches.sort(key=lambda item: item[0], reverse=True)
+    rank, key, target = matches[0]
+    if len(matches) > 1 and matches[1][0] == rank:
+        raise ToolException("Several connection profiles match. Choose a source_id explicitly.")
+    return key, target
 
 
 def validate_artifact_source(source: dict[str, str]) -> None:
@@ -60,6 +122,10 @@ def validate_artifact_source(source: dict[str, str]) -> None:
     is_git = source["kind"] == "git"
     try:
         endpoint = urlsplit(_url(source, "ssh" if is_git else "https"))
+        if source.get("scope") == "prefix":
+            _scope_address(source)
+            if source.get("default_repository"):
+                repository_for(source)
     except (ValueError, ToolException):
         raise ValueError("Проверьте адрес репозитория, порт и путь.") from None
     if not is_git:
@@ -240,25 +306,37 @@ def build_artifact_tools(
         if not await authorize():
             raise PermissionError("Artifact source access has been revoked.")
 
-    def lookup(source_id: str, kind: str) -> dict[str, str]:
+    def lookup(source_id: str, kind: str, repository_url: str) -> tuple[str, dict[str, str]]:
+        if not source_id and repository_url:
+            return find_repository(sources, kind, repository_url)
         source = sources.get(source_id)
         if not source or source["kind"] != kind:
             raise ToolException("Choose an available source of the correct kind.")
-        return source
+        return source_id, repository_for(source, repository_url)
 
     async def list_artifact_sources() -> list[dict[str, str]]:
-        """List configured Git SSH repositories and Maven repositories by source ID."""
+        """List repository IDs and published Git or Maven connection profiles with URL scopes."""
         await check()
-        return [{"id": key, "kind": item["kind"]} for key, item in sources.items()]
+        return [
+            {"id": key, "kind": item["kind"], **(
+                {"scope_url": item["url"]} if item.get("scope") == "prefix" else {}
+            )}
+            for key, item in sources.items()
+        ]
 
-    async def fetch_git_snapshot(source_id: str, ref: str = "") -> str:
-        """Read a configured Git repo branch/tag (default HEAD) into the offline workspace.
+    async def fetch_git_snapshot(
+        source_id: str = "", ref: str = "", repository_url: str = "",
+    ) -> str:
+        """Read a Git branch/tag (default HEAD) into the offline workspace.
 
+        Use a configured source_id, or supply an ssh:// repository_url to match a published
+        profile automatically. Provide both to select an explicit profile for a repository.
         Returns a tar file path, inspect or extract its source/ directory with run_in_workspace.
         """
         await check()
         try:
-            data = await _snapshot(lookup(source_id, "git"), ref)
+            _, source = lookup(source_id, "git", repository_url)
+            data = await _snapshot(source, ref)
             await check()
             return await workspace.put_file("source.tar", data)
         except PermissionError:
@@ -267,21 +345,26 @@ def build_artifact_tools(
             raise ToolException("Could not transfer Git snapshot into the workspace.") from None
 
     async def fetch_maven_artifact(
-        source_id: str, group: str, artifact: str, version: str, extension: str = "jar",
-        classifier: str = "",
+        group: str, artifact: str, version: str, source_id: str = "", extension: str = "jar",
+        classifier: str = "", repository_url: str = "",
     ) -> str:
         """Fetch a dependency file by Gradle/Maven coordinates into the turn's local repository.
 
+        Use a configured source_id, or provide an HTTPS repository_url inside a published scope.
         The Gradle build can resolve staged files. For transitive dependencies fetch their
         metadata (extension "pom" or "module") and binaries as required. Returns the file path.
         """
         await check()
         try:
-            name, data = await _maven(lookup(source_id, "maven"), group, artifact, version,
+            key, source = lookup(source_id, "maven", repository_url)
+            name, data = await _maven(source, group, artifact, version,
                                       extension, classifier)
             await check()
             directories = (*group.split("."), artifact, version)
-            return await workspace.put_dependency(source_id, directories, name, data)
+            if repository_url:
+                digest = hashlib.sha256(source["url"].encode()).hexdigest()[:12]
+                key = f"{key}-{digest}"
+            return await workspace.put_dependency(key, directories, name, data)
         except PermissionError:
             raise
         except (ValueError, OSError, httpx.HTTPError, TimeoutError):

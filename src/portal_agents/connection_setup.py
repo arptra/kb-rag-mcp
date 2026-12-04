@@ -21,7 +21,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from corporate_kb.mcp.servers import McpServerDefinition
-from portal_agents.artifacts import probe_git, probe_maven
+from portal_agents.artifacts import probe_git, probe_maven, repository_for
 from portal_agents.connections import (
     _HEADERS,
     _ID,
@@ -41,7 +41,7 @@ from portal_agents.tools import discover_read_tool_catalog
 Kind = Literal["git", "maven", "mcp", "docker"]
 Step = Literal[
     "kind", "url", "id", "username", "secret", "known_hosts", "token", "tools", "image",
-    "coordinates", "details",
+    "coordinates", "repository_url", "details",
 ]
 _COMMAND = re.compile(r"^/(?:подключения|подклбчения|connections)(?=\s|$)", re.IGNORECASE)
 _KEY_START = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
@@ -57,9 +57,15 @@ _TOOL_NAME = re.compile(r"[\w.:-]{1,128}")
 _KINDS: dict[str, Kind] = {"git": "git", "ssh": "git", "maven": "maven", "gradle": "maven",
                            "mcp": "mcp", "docker": "docker"}
 _IMAGE_REF = re.compile(r"(?:[\w.-]+(?::\d+)?/)*[\w.-]+:[\w.-]+")
+_PROFILE = re.compile(
+    r"\b(?:профил[ьяе]|общ(?:ий|ие)\s+(?:ключ|токен|доступ|уч[её]тные данные)"
+    r"|(?:для|на)\s+(?:вс(?:ех|е|его|есь)\s+(?:реп\w*|хост\w*|сервер\w*)"
+    r"|групп\w*\s+(?:реп\w*|проект\w*)|(?:нескольких|разных|многих|тысяч[иа]?|\d+)\s+реп\w*))\b",
+    re.IGNORECASE,
+)
 _DRAFT_FIELDS = {
     "kind", "url", "id", "name", "username", "secret", "known_hosts", "tools", "image",
-    "coordinates",
+    "coordinates", "scope", "repository_url",
 }
 _LABELS = {
     "id": r"id|идентификатор",
@@ -130,12 +136,14 @@ def _parse(text: str, expected: Step | None) -> dict[str, Any]:
         if not isinstance(data, dict):
             return {"issue": "Опишите одно подключение или вставьте его JSON."}
         aliases = {"type": "kind", "password": "secret", "ssh_key": "secret",
-                   "token": "secret", "gav": "coordinates"}
+                   "token": "secret", "gav": "coordinates", "scope_url": "url"}
         values: dict[str, Any] = {}
         for field, value in data.items():
             name = aliases.get(field, field)
             if name in _DRAFT_FIELDS and isinstance(value, str):
                 values[name] = value
+        if "scope_url" in data:
+            values.setdefault("scope", "prefix")
         if isinstance(tools := data.get("tools"), list) and all(isinstance(t, str) for t in tools):
             values["tools"] = tools
         if isinstance(tools, str):
@@ -159,11 +167,17 @@ def _parse(text: str, expected: Step | None) -> dict[str, Any]:
         return {"secret" if expected == "token" else expected: text.strip("'\x22")}
     urls = list(dict.fromkeys(url.rstrip(".,") for url in _URL.findall(content)))
     if len(urls) > 1:
-        return {"issue": "Вижу несколько адресов. Пришлите данные одного подключения."}
+        return {"issue": "Вижу несколько адресов. Сначала пришлите адрес подключения или группы."}
     scp = _SCP.search(content) if not urls else None
     url = urls[0] if urls else f"ssh://{scp[1]}/{scp[2].lstrip('/')}" if scp else ""
+    profile = bool(_PROFILE.search(content))
+    if profile:
+        parsed["scope"] = "prefix"
     if url:
-        parsed["url"] = url
+        is_example = (expected == "repository_url" and not profile) or (
+            profile and url.startswith("ssh://") and url.rstrip("/").endswith(".git")
+        )
+        parsed["repository_url" if is_example else "url"] = url
     kind = (
         _kind(content, url, key[0] if key else None)
         if expected != "tools" or url or key else None
@@ -201,7 +215,8 @@ def _draft(turns: list[Turn]) -> dict[str, Any]:
         if (kind and draft.get("kind") and kind != draft["kind"]) or (
             url and draft.get("url") and url != draft["url"]
         ):
-            draft = {"kind": draft["kind"]} if not kind and "kind" in draft else {}
+            draft = {key: draft[key] for key in ("kind", "scope") if key in draft
+                     and (not kind or kind == draft.get("kind"))}
         if not values:
             continue
         draft.pop("issue", None)
@@ -227,7 +242,8 @@ async def _source(
     endpoint = urlsplit(url)
     if kind == "git":
         _endpoint(url, {"ssh"}, ssh=True)
-        name = endpoint.path.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+        name = (endpoint.path.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+                or (endpoint.hostname or "").split(".")[0])
     else:
         _endpoint(url, {"https"})
         name = (endpoint.hostname or "").split(".")[0]
@@ -238,9 +254,17 @@ async def _source(
     if not isinstance(key, str) or not _ID.fullmatch(key):
         return Reply("Укажите ID подключения латиницей, например payments-api.", "id")
     old = rows.get("source:" + key, {})
-    if old and (old["url"] != url or old["kind"] != kind):
-        return Reply("Этот ID уже занят другим подключением. Укажите свободный ID.", "id")
+    scope = draft.get("scope", old.get("scope", "repository"))
     username = draft.get("username", old.get("username", ""))
+    if old and (old["url"] != url or old["kind"] != kind):
+        if scope != "prefix" or old.get("scope") == "prefix" or old["kind"] != kind:
+            return Reply("Этот ID уже занят другим подключением. Укажите свободный ID.", "id")
+        try:
+            repository_for({"kind": kind, "url": url, "username": username, "scope": scope},
+                           old["url"])
+        except (ToolException, ValueError):
+            return Reply("Действующий репозиторий находится вне новой области. "
+                         "Укажите свободный ID для профиля.", "id")
     secret = draft.get("secret")
     hosts = draft.get("known_hosts")
     reuse = username == old.get("username", "")
@@ -256,15 +280,24 @@ async def _source(
         return Reply("Пришлите пароль или токен к этому Maven-репозиторию.", "secret")
     elif has_secret and not username:
         return Reply("Теперь нужен логин к Maven-репозиторию.", "username")
-    config = Source(kind=kind, url=url, username=username, secret=secret, known_hosts=hosts)
+    config = Source(kind=kind, url=url, username=username, secret=secret, known_hosts=hosts,
+                    scope=scope)
     try:
         source = await asyncio.to_thread(source_config, config, old)
     except ValueError as exc:
         return Reply(str(exc), "details")
+    if scope == "prefix" and not (draft.get("repository_url") or source.get("default_repository")):
+        return Reply("Пришлите адрес любого репозитория в этой области для проверки доступа.",
+                     "repository_url")
+    try:
+        target = repository_for(source, draft.get("repository_url", ""))
+    except (ToolException, ValueError):
+        return Reply("Пришлите полный адрес проверочного репозитория внутри области профиля.",
+                     "repository_url")
     await authorize()
     if kind == "git":
         try:
-            await probe_git(source)
+            await probe_git(target)
         except (ToolException, OSError, TimeoutError):
             return Reply("Чтение HEAD по SSH не прошло. Пришлите исправленный адрес, ключ "
                          "или строку known_hosts для повторной проверки.", "details")
@@ -274,7 +307,7 @@ async def _source(
         match = _COORDINATES.fullmatch(coordinates) if isinstance(coordinates, str) else None
         try:
             status = await probe_maven(
-                source, (match[1], match[2], match[3]) if match else None,
+                target, (match[1], match[2], match[3]) if match else None,
             )
         except ToolException:
             return Reply("Проверка POM не прошла. Укажите другие координаты доступной "
@@ -298,6 +331,9 @@ async def _source(
                          "доступную зависимость в формате group:artifact:version.", "coordinates")
         checked = "POM зависимости доступен." if match else "Maven-репозиторий ответил по HTTPS."
     await _save(store, "source:" + key, source, old, authorize)
+    if scope == "prefix":
+        return Reply(f"{checked} Профиль «{key}» сохранён для этой области. "
+                     "В следующих запросах указывайте адрес нужного репозитория.")
     return Reply(f"{checked} Подключение «{key}» сохранено для всех агентов. "
                  "Используйте его ID в запросах к агенту.")
 
@@ -390,12 +426,15 @@ async def setup_connection(
     if ("url" not in draft and (source := rows.get("source:" + draft.get("id", "")))
             and draft.get("kind", source["kind"]) == source["kind"]):
         draft.update(kind=source["kind"], url=source["url"])
+        draft.setdefault("scope", source.get("scope", "repository"))
     if not draft.get("kind"):
         return Reply("Что подключаем: Git по SSH, Maven для Gradle, MCP или Docker?",
                      "kind")
     if draft["kind"] == "docker":
         return await _workspace(store, draft, rows.get("workspace", {}), authorize)
     if not draft.get("url"):
+        if draft.get("scope") == "prefix" and draft["kind"] in {"git", "maven"}:
+            return Reply("Укажите общий адрес хоста или группы для профиля.", "url")
         protocol = {"git": "SSH-адрес Git", "maven": "HTTPS-адрес Maven",
                     "mcp": "URL сервера MCP"}[draft["kind"]]
         return Reply(f"Укажите {protocol}.", "url")
