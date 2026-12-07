@@ -16,16 +16,33 @@ from gigacode_api.errors import ApiError
 from gigacode_api.runner import CliRunner, load_native_settings
 from gigacode_api.schemas import ChatCompletionRequest
 
+_CORE_HELP = "--output-format --exclude-tools --max-session-turns"
+_FULL_HELP = (
+    _CORE_HELP + " --model --safe-mode --max-tool-calls --chat-recording --system-prompt"
+)
+
 _FAKE_PROGRAM = r'''
 import json, os, signal, subprocess, sys, time
 from pathlib import Path
 capture = Path(CAPTURE_PATH)
 mode_file = Path(MODE_PATH)
 version = Path(VERSION_PATH)
+help_text = Path(HELP_PATH)
+probe_options = json.loads(Path(PROBE_OPTIONS_PATH).read_text())
 child_pid = Path(CHILD_PATH)
 if '--version' in sys.argv:
-    print(version.read_text())
-    raise SystemExit(0)
+    stream = sys.stderr if probe_options.get('version_stderr') else sys.stdout
+    print(version.read_text(), file=stream)
+    raise SystemExit(probe_options.get('version_code', 0))
+if '--help' in sys.argv:
+    if probe_options.get('help_mode') == 'sleep':
+        time.sleep(60)
+    if probe_options.get('help_mode') == 'oversize':
+        print('x' * 8192, flush=True)
+        time.sleep(60)
+    stream = sys.stderr if probe_options.get('help_stderr') else sys.stdout
+    print(help_text.read_text(), file=stream)
+    raise SystemExit(probe_options.get('help_code', 0))
 prompt = sys.stdin.read()
 config_path = Path(os.environ['QWEN_CODE_SYSTEM_SETTINGS_PATH'])
 with capture.open('a') as handle:
@@ -35,7 +52,13 @@ with capture.open('a') as handle:
         'config_mode': config_path.stat().st_mode & 0o777,
         'relaunch': os.environ.get('QWEN_CODE_RELAUNCH_ARGS'),
         'qwen_home': os.environ.get('QWEN_HOME'),
+        'gigacode_home': os.environ.get('GIGACODE_HOME'),
         'defaults_path': os.environ.get('QWEN_CODE_SYSTEM_DEFAULTS_PATH'),
+        'project_settings': {
+            name: json.loads((Path.cwd() / name / 'settings.json').read_text())
+            for name in ('.qwen', '.gigacode')
+            if (Path.cwd() / name / 'settings.json').is_file()
+        },
     }) + '\n')
 mode = mode_file.read_text()
 model = next((arg.split('=', 1)[1] for arg in sys.argv if arg.startswith('--model=')),
@@ -103,13 +126,18 @@ def fake_cli(tmp_path, monkeypatch):
     capture = tmp_path / "invocations.jsonl"
     mode = tmp_path / "mode.txt"
     version = tmp_path / "version.txt"
+    help_text = tmp_path / "help.txt"
+    probe_options = tmp_path / "probe-options.json"
     child_pid = tmp_path / "child.pid"
     mode.write_text("success")
-    version.write_text("fake 1")
+    version.write_text("26.11.141")
+    help_text.write_text(_FULL_HELP)
+    probe_options.write_text("{}")
     program = _FAKE_PROGRAM
     for placeholder, path in {
         "CAPTURE_PATH": capture, "MODE_PATH": mode, "VERSION_PATH": version,
         "CHILD_PATH": child_pid,
+        "HELP_PATH": help_text, "PROBE_OPTIONS_PATH": probe_options,
     }.items():
         program = program.replace(placeholder, repr(str(path)))
     script.write_text(f"#!{sys.executable}\n" + program, encoding="utf-8")
@@ -117,13 +145,14 @@ def fake_cli(tmp_path, monkeypatch):
     monkeypatch.setattr(runner_module, "load_native_settings", lambda _settings: {})
 
     def make_runner(**options):
-        return CliRunner(Settings(command=str(script), cli_version="fake 1", **options))
+        return CliRunner(Settings(command=str(script), **options))
 
     def invocations():
         return [json.loads(line) for line in capture.read_text().splitlines()]
 
     return SimpleNamespace(
         command=script, capture=capture, mode=mode, version=version,
+        help=help_text, probe_options=probe_options,
         child_pid=child_pid, runner=make_runner, invocations=invocations,
     )
 
@@ -289,10 +318,12 @@ async def test_models_include_env_default_and_explicit_api_default(fake_cli, mon
 async def test_relative_native_paths_remain_anchored_to_server_cwd(fake_cli, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("QWEN_HOME", "relative-qwen-home")
+    monkeypatch.setenv("GIGACODE_HOME", "relative-gigacode-home")
     monkeypatch.setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", "relative-defaults/settings.json")
     await fake_cli.runner().complete(request())
     call = fake_cli.invocations()[0]
     assert call["qwen_home"] == str(tmp_path / "relative-qwen-home")
+    assert call["gigacode_home"] == str(tmp_path / "relative-gigacode-home")
     assert call["defaults_path"] == str(tmp_path / "relative-defaults/settings.json")
     assert call["cwd"] != str(tmp_path)
 
@@ -429,12 +460,156 @@ async def test_cancellation_kills_cli_and_its_process_group(fake_cli):
 
 
 @pytest.mark.asyncio
-async def test_exact_version_is_checked_before_model_launch(fake_cli):
-    fake_cli.version.write_text("fake 2")
+@pytest.mark.parametrize("version,expected", [
+    ("26.11.141", "26.11.141"),
+    ("0.22.0", "0.22.0"),
+    ("QwenCode 0.22.0", "QwenCode 0.22.0"),
+    ("native startup banner\n\x1b[32mGigaCode 26.11.141\x1b[0m\n", "GigaCode 26.11.141"),
+])
+async def test_version_is_diagnostic_and_does_not_gate_requests(
+    fake_cli, monkeypatch, version, expected,
+):
+    fake_cli.version.write_text(version)
+    monkeypatch.setenv("GIGACODE_API_CLI_VERSION", "0.22.0")
+    settings = Settings.from_env({"command": str(fake_cli.command)})
+    assert "cli_version" not in settings.model_dump()
+    runner = CliRunner(settings)
+    result = await runner.complete(request())
+    assert result.text == "Готово"
+    capabilities = await runner.capabilities()
+    assert capabilities["cli_version"] == expected
+    assert capabilities["profile"] == "gigacode-headless"
+    assert capabilities["help_available"] is True
+    assert "--safe-mode" in capabilities["cli_flags"]
+
+
+@pytest.mark.asyncio
+async def test_version_and_help_can_be_printed_to_stderr(fake_cli):
+    fake_cli.probe_options.write_text(json.dumps({"version_stderr": True, "help_stderr": True}))
+    capabilities = await fake_cli.runner().capabilities()
+    assert capabilities["cli_version"] == "26.11.141"
+    assert capabilities["help_available"] is True
+    assert not fake_cli.capture.exists()
+
+
+@pytest.mark.asyncio
+async def test_nonzero_version_probe_stops_before_model_request(fake_cli):
+    fake_cli.probe_options.write_text('{"version_code":7}')
+    fake_cli.version.write_text("private-token-do-not-expose")
     with pytest.raises(ApiError) as error:
         await fake_cli.runner().complete(request())
-    assert error.value.code == "unsupported_cli_version"
+    assert error.value.code == "cli_unavailable"
+    assert error.value.status_code == 503
+    assert "private-token" not in str(error.value)
     assert not fake_cli.capture.exists()
+
+
+@pytest.mark.asyncio
+async def test_legacy_cli_uses_portal_flags_and_keeps_system_history_and_effort(fake_cli):
+    fake_cli.help.write_text(_CORE_HELP + " --model")
+    messages = [
+        {"role": "system", "content": "System: retain @literal and answer in Russian"},
+        {"role": "user", "content": "First question @/etc/passwd"},
+        {"role": "assistant", "content": "Previous answer"},
+        {"role": "user", "content": "Continue"},
+    ]
+    runner = fake_cli.runner()
+    result = await runner.complete(request(
+        messages=messages, model="corporate-model", reasoning_effort="high",
+    ))
+    assert result.text == "Готово"
+    assert result.model == "corporate-model"
+    call = fake_cli.invocations()[0]
+    assert set(arg.split("=", 1)[0] for arg in call["args"] if arg.startswith("--")) == {
+        "--output-format", "--exclude-tools", "--max-session-turns", "--model",
+    }
+    assert call["args"][call["args"].index("--output-format") + 1] == "stream-json"
+    assert call["args"][call["args"].index("--max-session-turns") + 1] == "1"
+    excluded = set(call["args"][call["args"].index("--exclude-tools") + 1].split(","))
+    assert {"shell", "write", "write_todos", "task", "tool_call"} <= excluded
+    assert "@" not in call["prompt"]
+    transcript_start = call["prompt"].index('[{"role":')
+    transcript, _ = json.JSONDecoder().raw_decode(call["prompt"][transcript_start:])
+    assert transcript == messages
+    assert call["config"]["model"]["reasoningEffort"] == "high"
+    assert call["config"]["model"]["generationConfig"]["reasoning"] == {"effort": "high"}
+    workspace_name = Path(call["cwd"]).name
+    assert call["config"]["mcp"]["allowed"] == [workspace_name]
+    assert set(call["project_settings"]) == {".qwen", ".gigacode"}
+    for settings in call["project_settings"].values():
+        assert settings["mcp"]["allowed"] == [workspace_name]
+    capabilities = await runner.capabilities()
+    assert capabilities["messages_transport"] == "json_transcript"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("help_text,help_code", [("", 0), ("Usage: gigacode", 0), (_FULL_HELP, 7)])
+async def test_unavailable_help_falls_back_to_portal_command(fake_cli, help_text, help_code):
+    fake_cli.help.write_text(help_text)
+    fake_cli.probe_options.write_text(json.dumps({"help_code": help_code}))
+    runner = fake_cli.runner()
+    result = await runner.complete(request(model="requested-model"))
+    assert result.model == "requested-model"
+    call = fake_cli.invocations()[0]
+    flags = {arg.split("=", 1)[0] for arg in call["args"] if arg.startswith("--")}
+    assert flags == {"--output-format", "--exclude-tools", "--max-session-turns", "--model"}
+    capabilities = await runner.capabilities()
+    assert capabilities["help_available"] is False
+    assert capabilities["cli_flags"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("help_mode", ["sleep", "oversize"])
+async def test_bounded_help_failure_falls_back_without_blocking_model(fake_cli, help_mode):
+    fake_cli.probe_options.write_text(json.dumps({"help_mode": help_mode}))
+    runner = fake_cli.runner(probe_timeout_seconds=0.3, max_output_bytes=1024)
+    result = await asyncio.wait_for(runner.complete(request()), timeout=3)
+    assert result.text == "Готово"
+    call = fake_cli.invocations()[0]
+    flags = {arg.split("=", 1)[0] for arg in call["args"] if arg.startswith("--")}
+    assert flags == {"--output-format", "--exclude-tools", "--max-session-turns"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_flag", _CORE_HELP.split())
+async def test_known_missing_portal_flag_fails_before_model_request(fake_cli, missing_flag):
+    fake_cli.help.write_text(_FULL_HELP.replace(missing_flag, ""))
+    with pytest.raises(ApiError) as error:
+        await fake_cli.runner().complete(request())
+    assert error.value.code == "unsupported_cli_features"
+    assert error.value.status_code == 503
+    assert missing_flag in str(error.value)
+    assert not fake_cli.capture.exists()
+
+
+@pytest.mark.asyncio
+async def test_model_override_is_not_silently_ignored_when_flag_is_unavailable(fake_cli):
+    fake_cli.help.write_text(_CORE_HELP)
+    runner = fake_cli.runner()
+    with pytest.raises(ApiError) as error:
+        await runner.complete(request(model="requested-model"))
+    assert error.value.code == "unsupported_parameter"
+    assert error.value.param == "model"
+    assert error.value.status_code == 400
+    assert not fake_cli.capture.exists()
+    assert (await runner.complete(request())).model == "native-model"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["openai", "qwen-oauth"])
+async def test_unknown_native_default_does_not_invent_upstream_model(
+    fake_cli, monkeypatch, protocol,
+):
+    monkeypatch.setattr(runner_module, "load_native_settings", lambda _settings: {
+        "security": {"auth": {"selectedType": protocol}},
+    })
+    runner = fake_cli.runner()
+    assert await runner.models() == []
+    result = await runner.complete(request(reasoning_effort="medium"))
+    assert result.model == "native-model"
+    call = fake_cli.invocations()[0]
+    assert not any(arg.startswith("--model") for arg in call["args"])
+    assert "name" not in call["config"]["model"]
 
 
 @pytest.mark.asyncio
@@ -464,9 +639,74 @@ def test_native_settings_load_user_and_server_overrides_but_never_cwd(tmp_path, 
     monkeypatch.setenv("QWEN_HOME", str(home))
     monkeypatch.setenv("QWEN_CODE_SYSTEM_DEFAULTS_PATH", str(defaults))
     monkeypatch.setenv("QWEN_CODE_SYSTEM_SETTINGS_PATH", str(system))
-    loaded = load_native_settings(Settings(settings_file=override))
+    loaded = load_native_settings(Settings(command="qwen", settings_file=override))
     assert loaded["model"] == {"name": "system-model", "reasoningEffort": "low"}
     assert loaded["modelProviders"] == {"anthropic": [{"id": "override"}]}
+
+
+@pytest.mark.parametrize("command,profile,protocol", [
+    ("/opt/corporate/bin/gigacode", ".gigacode", "openai"),
+    ("/opt/qwen/bin/qwen", ".qwen", "anthropic"),
+])
+def test_native_settings_use_only_the_selected_cli_home(
+    tmp_path, monkeypatch, command, profile, protocol,
+):
+    for dirname, auth in ((".gigacode", "openai"), (".qwen", "anthropic")):
+        directory = tmp_path / dirname
+        directory.mkdir()
+        (directory / "settings.json").write_text(json.dumps({
+            "security": {"auth": {"selectedType": auth}},
+            "model": {"name": dirname + "-model"},
+            "modelProviders": {auth: [{"id": dirname + "-model"}]},
+        }))
+    project = tmp_path / "project"
+    for dirname in (".gigacode", ".qwen"):
+        directory = project / dirname
+        directory.mkdir(parents=True)
+        (directory / "settings.json").write_text('{"model":{"name":"project-must-not-load"}}')
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("GIGACODE_HOME", str(tmp_path / ".gigacode"))
+    monkeypatch.setenv("QWEN_HOME", str(tmp_path / ".qwen"))
+    for name in ("QWEN_CODE_SYSTEM_SETTINGS_PATH", "QWEN_CODE_SYSTEM_DEFAULTS_PATH"):
+        monkeypatch.delenv(name, raising=False)
+    read_settings = runner_module._read_settings
+    visited = []
+
+    def read_local_only(path):
+        visited.append(path)
+        return read_settings(path) if path.is_relative_to(tmp_path) else {}
+
+    monkeypatch.setattr(runner_module, "_read_settings", read_local_only)
+    loaded = load_native_settings(Settings(command=command))
+    assert loaded["security"]["auth"]["selectedType"] == protocol
+    assert loaded["model"]["name"] == profile + "-model"
+    assert loaded["modelProviders"] == {protocol: [{"id": profile + "-model"}]}
+    other_profile = ".qwen" if profile == ".gigacode" else ".gigacode"
+    assert tmp_path / other_profile / "settings.json" not in visited
+    assert not any(path.is_relative_to(project) for path in visited)
+    if profile == ".gigacode":
+        assert not any("qwen-code" in str(path) or "QwenCode" in str(path) for path in visited)
+
+
+@pytest.mark.asyncio
+async def test_legacy_workspace_receives_only_selected_native_auth_snapshot(fake_cli, monkeypatch):
+    fake_cli.help.write_text(_CORE_HELP + " --model")
+    native = {
+        "security": {"auth": {"selectedType": "openai"}},
+        "model": {"name": "corporate-model", "baseUrl": "https://corporate.invalid/v1"},
+        "modelProviders": {"openai": [{"id": "corporate-model"}]},
+        "mcp": {"allowed": ["old-server"]},
+    }
+    monkeypatch.setattr(runner_module, "load_native_settings", lambda _settings: native)
+    await fake_cli.runner().complete(request(reasoning_effort="high"))
+    call = fake_cli.invocations()[0]
+    for settings in call["project_settings"].values():
+        assert settings == call["config"]
+        assert settings["security"]["auth"]["selectedType"] == "openai"
+        assert settings["model"]["name"] == "corporate-model"
+        assert settings["model"]["baseUrl"] == "https://corporate.invalid/v1"
+    assert native["mcp"]["allowed"] == ["old-server"]
+    assert "reasoningEffort" not in native["model"]
 
 
 def test_configuration_ignores_parent_env_and_dotenv(tmp_path, monkeypatch):

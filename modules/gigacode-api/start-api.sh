@@ -8,7 +8,6 @@ API_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # === НАСТРОЙКИ: при необходимости измените значения после :- или задайте env ===
 # Автовыбор команды: gigacode, если установлен, иначе qwen.
 export GIGACODE_API_COMMAND="${GIGACODE_API_COMMAND:-$(command -v gigacode || command -v qwen || printf '%s' qwen)}"
-export GIGACODE_API_CLI_VERSION="${GIGACODE_API_CLI_VERSION:-0.22.0}"
 # Пусто = модель/усилие из текущих настроек CLI. Можно указать ID и low/medium/high/xhigh/max.
 export GIGACODE_API_DEFAULT_MODEL="${GIGACODE_API_DEFAULT_MODEL:-}"
 export GIGACODE_API_DEFAULT_REASONING_EFFORT="${GIGACODE_API_DEFAULT_REASONING_EFFORT:-}"

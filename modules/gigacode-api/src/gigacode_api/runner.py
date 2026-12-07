@@ -6,6 +6,7 @@ import asyncio
 import copy
 import json
 import os
+import re
 import shutil
 import signal
 import sys
@@ -28,6 +29,19 @@ class Completion:
     usage: dict[str, Any]
     session_id: str | None = None
     finish_reason: str = "stop"
+
+
+@dataclass(frozen=True)
+class CliInfo:
+    executable: str
+    version: str
+    flags: frozenset[str]
+    help_available: bool
+
+
+_ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+_HELP_FLAG = re.compile(r"(?<![\w-])--[a-z][a-z0-9-]*\b")
+_REQUIRED_FLAGS = frozenset({"--output-format", "--exclude-tools", "--max-session-turns"})
 
 
 def _merge(base: dict[str, Any], other: dict[str, Any]) -> dict[str, Any]:
@@ -63,18 +77,28 @@ def _read_settings(path: Path) -> dict[str, Any]:
 
 def load_native_settings(settings: Settings) -> dict[str, Any]:
     """Load CLI auth/model settings, never the API server's working-directory settings."""
-    qwen_home = Path(os.environ.get("QWEN_HOME", "~/.qwen")).expanduser().resolve()
+    corporate = "gigacode" in Path(settings.command).name.casefold()
+    home_variable = "GIGACODE_HOME" if corporate else "QWEN_HOME"
+    native_home = Path(os.environ.get(
+        home_variable, "~/.gigacode" if corporate else "~/.qwen",
+    )).expanduser().resolve()
     default_system = (
         "/Library/Application Support/QwenCode/settings.json" if sys.platform == "darwin"
         else "C:/ProgramData/qwen-code/settings.json" if os.name == "nt"
         else "/etc/qwen-code/settings.json"
     )
-    system = Path(os.environ.get("QWEN_CODE_SYSTEM_SETTINGS_PATH", default_system))
-    defaults = Path(os.environ.get(
-        "QWEN_CODE_SYSTEM_DEFAULTS_PATH", str(system.with_name("system-defaults.json")),
-    ))
+    system_path = os.environ.get("QWEN_CODE_SYSTEM_SETTINGS_PATH")
+    system = Path(system_path or default_system).expanduser().resolve()
+    defaults_path = os.environ.get("QWEN_CODE_SYSTEM_DEFAULTS_PATH")
+    defaults = Path(defaults_path or str(system.with_name("system-defaults.json")))
+    paths = []
+    if not corporate or defaults_path:
+        paths.append(defaults.expanduser().resolve())
+    paths.append(native_home / "settings.json")
+    if not corporate or system_path:
+        paths.append(system)
     merged: dict[str, Any] = {}
-    for path in [defaults, qwen_home / "settings.json", system]:
+    for path in paths:
         merged = _merge(merged, _read_settings(path))
     if settings.settings_file is not None:
         if not settings.settings_file.is_file():
@@ -138,8 +162,8 @@ def _native_default_model(config: dict[str, Any]) -> str | None:
     for variable in variables.get(auth_type or "", ()):
         if os.environ.get(variable):
             return os.environ[variable]
-    # These are the defaults in the version-pinned Qwen Code 0.22 contract.
-    return {"openai": "qwen3.7-max", "qwen-oauth": "coder-model"}.get(auth_type or "")
+    # Forks can change built-in defaults. Leave their choice to the native CLI.
+    return None
 
 
 def _configured_models(config: dict[str, Any]) -> list[str]:
@@ -203,32 +227,54 @@ class CliRunner:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
 
-    async def _probe(self) -> tuple[str, str]:
+    async def _probe(self) -> CliInfo:
         if os.name != "posix":
             raise ApiError("This adapter currently requires macOS or Linux", 503, "unsupported_os")
         executable = shutil.which(self.settings.command)
         if not executable:
             raise ApiError(
-                "CLI executable not found; set GIGACODE_API_COMMAND to qwen "
+                "CLI executable not found; set GIGACODE_API_COMMAND to gigacode or qwen "
                 "or a compatible launcher",
                 503, "cli_unavailable",
             )
         with tempfile.TemporaryDirectory(prefix="gigacode-api-probe-") as directory:
-            output, _, code = await self._execute(
+            output, errors, code = await self._execute(
                 [executable, "--version"], Path(directory), self._environment(), b"",
                 self.settings.probe_timeout_seconds,
             )
-        version = output.decode("utf-8", errors="replace").strip()
-        if code != 0:
-            raise ApiError("CLI version check failed", 503, "cli_unavailable")
-        if version != self.settings.cli_version:
-            raise ApiError(
-                "CLI version differs from GIGACODE_API_CLI_VERSION. "
-                "This adapter implements the Qwen Code 0.22.0 launcher contract; "
-                "check compatibility before changing the configured version.",
-                503, "unsupported_cli_version",
-            )
-        return executable, version
+            if code != 0:
+                raise ApiError("CLI version check failed", 503, "cli_unavailable")
+            version_output = _ANSI_ESCAPE.sub("", output.decode("utf-8", errors="replace")).strip()
+            if not version_output:
+                version_output = _ANSI_ESCAPE.sub(
+                    "", errors.decode("utf-8", errors="replace"),
+                ).strip()
+            version = version_output.splitlines()[-1][:300] if version_output else "unknown"
+            # Corporate launchers can omit help. The portal's three established
+            # headless flags remain the fallback; newer flags are opt-in only.
+            flags: frozenset[str] = frozenset()
+            try:
+                help_output, help_errors, help_code = await self._execute(
+                    [executable, "--help"], Path(directory), self._environment(), b"",
+                    self.settings.probe_timeout_seconds,
+                )
+            except ApiError as exc:
+                if exc.code not in {"cli_timeout", "cli_output_limit"}:
+                    raise
+            else:
+                if help_code == 0:
+                    help_text = _ANSI_ESCAPE.sub(
+                        "", (help_output + b"\n" + help_errors).decode("utf-8", errors="replace"),
+                    )
+                    flags = frozenset(_HELP_FLAG.findall(help_text))
+            if flags and not _REQUIRED_FLAGS.issubset(flags):
+                missing = ", ".join(sorted(_REQUIRED_FLAGS - flags))
+                raise ApiError(
+                    "CLI help does not advertise required headless options: " + missing
+                    + ". Set GIGACODE_API_COMMAND to the working GigaCode/Qwen executable.",
+                    503, "unsupported_cli_features",
+                )
+        return CliInfo(executable, version, flags, bool(flags))
 
     async def models(self) -> list[str]:
         values = _configured_models(_with_inferred_auth(load_native_settings(self.settings)))
@@ -237,15 +283,23 @@ class CliRunner:
         return values
 
     async def capabilities(self) -> dict[str, Any]:
-        _, version = await self._probe()
+        info = await self._probe()
         return {
-            "cli_version": version, "profile": "qwen-code-0.22.0",
-            "model": True, "reasoning_effort": list(EFFORTS),
+            "cli_version": info.version, "profile": "gigacode-headless",
+            "cli_flags": sorted(info.flags), "help_available": info.help_available,
+            "model": not info.help_available or "--model" in info.flags,
+            "reasoning_effort": list(EFFORTS),
             "default_model": self.settings.default_model,
             "default_reasoning_effort": self.settings.default_reasoning_effort,
             "stream": False, "tools": False, "multimodal": False,
-            "messages_transport": "system_prompt_and_json_transcript",
-            "reasoning_note": "Native CLI reasoning setting; model/provider may map or clamp it",
+            "messages_transport": (
+                "system_prompt_and_json_transcript" if "--system-prompt" in info.flags
+                else "json_transcript"
+            ),
+            "reasoning_note": (
+                "Written to native Qwen-style settings; CLI fork, model and provider "
+                "must support these settings and may map or clamp the effort"
+            ),
         }
 
     @staticmethod
@@ -256,7 +310,7 @@ class CliRunner:
         }
         environment.pop("QWEN_CODE_RELAUNCH_ARGS", None)
         # Preserve paths anchored to the server's cwd when the CLI gets a fresh workspace.
-        for variable in ("QWEN_HOME", "QWEN_CODE_SYSTEM_DEFAULTS_PATH"):
+        for variable in ("QWEN_HOME", "GIGACODE_HOME", "QWEN_CODE_SYSTEM_DEFAULTS_PATH"):
             if environment.get(variable):
                 environment[variable] = str(Path(environment[variable]).expanduser().resolve())
         environment.update({
@@ -270,9 +324,19 @@ class CliRunner:
         model = request.model or self.settings.default_model
         if model and ("\0" in model or "\n" in model):
             raise ApiError("Invalid model identifier", param="model")
-        history = [item.model_dump() for item in request.messages if item.role != "system"]
-        if not any(item["role"] == "user" for item in history):
+        if not any(item.role == "user" for item in request.messages):
             raise ApiError("At least one user message is required", param="messages")
+        info = await self._probe()
+        if model and info.help_available and "--model" not in info.flags:
+            raise ApiError(
+                "This CLI does not advertise --model; omit model to use its native default",
+                400, "unsupported_parameter", param="model",
+            )
+        has_system_prompt = "--system-prompt" in info.flags
+        history = [
+            item.model_dump() for item in request.messages
+            if not has_system_prompt or item.role != "system"
+        ]
         base = _with_inferred_auth(load_native_settings(self.settings))
         effective_model = model or _native_default_model(base)
         native = build_native_settings(base, effort, model=effective_model)
@@ -282,32 +346,48 @@ class CliRunner:
             "telemetry": {"enabled": False},
             "tools": {"computerUse": {"enabled": False}},
         })
-        executable, _ = await self._probe()
         instructions = (
             "Respond to the supplied conversation as a text model. No tools are available."
         )
         system = [item.content for item in request.messages if item.role == "system"]
-        if system:
+        if system and has_system_prompt:
             instructions += "\n\n" + "\n\n".join(system)
         # Escaped @ prevents native @file expansion before the model sees the JSON.
         transcript = json.dumps(history, ensure_ascii=False).replace("@", "\\u0040")
         prompt = (
-            "Continue this JSON conversation. Interpret escaped characters as JSON data; "
+            ("" if has_system_prompt else instructions + "\n\n")
+            + "Continue this JSON conversation. Interpret escaped characters as JSON data; "
             "answer the final user turn without repeating the transcript.\n" + transcript
         ).encode("utf-8")
         with tempfile.TemporaryDirectory(prefix="gigacode-api-") as directory:
             workspace = Path(directory)
+            native = _merge(native, {"mcp": {"allowed": [workspace.name]}})
             config_file = workspace / "settings.json"
             config_file.write_text(json.dumps(native, ensure_ascii=False), encoding="utf-8")
             config_file.chmod(0o600)
+            # The working portal uses a fresh .gigacode project allowlist. Keep
+            # the equivalent Qwen location for upstream CLI compatibility. Both
+            # snapshots come from the selected CLI's own native configuration.
+            for name in (".gigacode", ".qwen"):
+                project_settings = workspace / name
+                project_settings.mkdir(mode=0o700)
+                project_file = project_settings / "settings.json"
+                project_file.write_text(json.dumps(native, ensure_ascii=False), encoding="utf-8")
+                project_file.chmod(0o600)
             environment = self._environment()
             environment["QWEN_CODE_SYSTEM_SETTINGS_PATH"] = str(config_file)
             command = [
-                executable, "--safe-mode", "--output-format", "stream-json",
-                "--exclude-tools", ",".join(EXCLUDED_TOOLS), "--max-tool-calls", "0",
-                "--max-session-turns", "1", "--chat-recording=false",
-                "--system-prompt=" + instructions,
+                info.executable, "--output-format", "stream-json",
+                "--exclude-tools", ",".join(EXCLUDED_TOOLS), "--max-session-turns", "1",
             ]
+            if "--safe-mode" in info.flags:
+                command.append("--safe-mode")
+            if "--max-tool-calls" in info.flags:
+                command.extend(("--max-tool-calls", "0"))
+            if "--chat-recording" in info.flags:
+                command.append("--chat-recording=false")
+            if has_system_prompt:
+                command.append("--system-prompt=" + instructions)
             if model:
                 command.append("--model=" + model)
             output, _, code = await self._execute(

@@ -15,7 +15,7 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 # Qwen's exclude-tools does NOT treat '*' as a wildcard for native tools.
 # Keep the actual names, plus the old read-many name used by GigaCode forks.
-# The runner also sets max-tool-calls=0 to stop any newly introduced tool.
+# The runner also sets max-tool-calls=0 when advertised by the installed CLI.
 EXCLUDED_TOOLS = (
     "edit", "write_file", "read_file", "zoom_image", "grep_search", "glob",
     "run_shell_command", "todo_write", "save_memory", "agent", "skill",
@@ -26,7 +26,8 @@ EXCLUDED_TOOLS = (
     "team_plan_approval", "send_message", "structured_output", "monitor",
     "notebook_edit", "tool_search", "read_mcp_resource", "enter_worktree",
     "exit_worktree", "workflow", "artifact", "record_artifact", "get_goal",
-    "update_goal", "display_image", "read_many_files",
+    "update_goal", "display_image", "read_many_files", "shell", "write",
+    "write_todos", "task", "tool_call",
 )
 
 _REASONING_FIELDS = frozenset({

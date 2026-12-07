@@ -12,7 +12,6 @@ class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
     command: str = "qwen"
-    cli_version: str = "0.22.0"
     default_model: str | None = None
     default_reasoning_effort: str | None = None
     host: str = "127.0.0.1"
@@ -29,7 +28,7 @@ class Settings(BaseModel):
     # Optional additional CLI configuration, merged above the user's CLI settings.
     settings_file: Path | None = None
 
-    @field_validator("command", "cli_version", "host")
+    @field_validator("command", "host")
     @classmethod
     def nonempty(cls, value: str) -> str:
         if not value.strip() or "\0" in value or "\n" in value:
