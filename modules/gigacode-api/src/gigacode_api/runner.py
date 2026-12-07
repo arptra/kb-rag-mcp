@@ -41,7 +41,24 @@ class CliInfo:
 
 _ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 _HELP_FLAG = re.compile(r"(?<![\w-])--[a-z][a-z0-9-]*\b")
-_REQUIRED_FLAGS = frozenset({"--output-format", "--exclude-tools", "--max-session-turns"})
+_OPTION_ERROR = re.compile(
+    r"^(?:(?:error:|\[error\])\s*)?(?:unknown|unrecognized|unrecognised|unsupported)"
+    r"\s+(?:arguments?|options?)(?::|\s)\s*(.*)$", re.IGNORECASE,
+)
+
+
+def _rejected_cli_option(output: bytes, errors: bytes, command: list[str]) -> str | None:
+    """Return only a passed flag name from an actual parser error, never its raw output."""
+    passed = {arg.split("=", 1)[0] for arg in command if arg.startswith("--")}
+    text = _ANSI_ESCAPE.sub("", (errors + b"\n" + output).decode("utf-8", errors="replace"))
+    for line in text.splitlines():
+        match = _OPTION_ERROR.match(line.strip())
+        if match:
+            for name in re.findall(r"(?<![\w-])(?:--)?([a-z][a-z0-9-]*)(?![\w-])", match[1]):
+                option = "--" + name
+                if option in passed:
+                    return option
+    return None
 
 
 def _merge(base: dict[str, Any], other: dict[str, Any]) -> dict[str, Any]:
@@ -250,8 +267,9 @@ class CliRunner:
                     "", errors.decode("utf-8", errors="replace"),
                 ).strip()
             version = version_output.splitlines()[-1][:300] if version_output else "unknown"
-            # Corporate launchers can omit help. The portal's three established
-            # headless flags remain the fallback; newer flags are opt-in only.
+            # Help is not exhaustive: corporate launchers can hide accepted flags.
+            # Like the portal, always attempt the established headless arguments.
+            # Advertised newer options are positive hints, never a compatibility gate.
             flags: frozenset[str] = frozenset()
             try:
                 help_output, help_errors, help_code = await self._execute(
@@ -267,13 +285,6 @@ class CliRunner:
                         "", (help_output + b"\n" + help_errors).decode("utf-8", errors="replace"),
                     )
                     flags = frozenset(_HELP_FLAG.findall(help_text))
-            if flags and not _REQUIRED_FLAGS.issubset(flags):
-                missing = ", ".join(sorted(_REQUIRED_FLAGS - flags))
-                raise ApiError(
-                    "CLI help does not advertise required headless options: " + missing
-                    + ". Set GIGACODE_API_COMMAND to the working GigaCode/Qwen executable.",
-                    503, "unsupported_cli_features",
-                )
         return CliInfo(executable, version, flags, bool(flags))
 
     async def models(self) -> list[str]:
@@ -287,7 +298,7 @@ class CliRunner:
         return {
             "cli_version": info.version, "profile": "gigacode-headless",
             "cli_flags": sorted(info.flags), "help_available": info.help_available,
-            "model": not info.help_available or "--model" in info.flags,
+            "model": True,
             "reasoning_effort": list(EFFORTS),
             "default_model": self.settings.default_model,
             "default_reasoning_effort": self.settings.default_reasoning_effort,
@@ -327,11 +338,6 @@ class CliRunner:
         if not any(item.role == "user" for item in request.messages):
             raise ApiError("At least one user message is required", param="messages")
         info = await self._probe()
-        if model and info.help_available and "--model" not in info.flags:
-            raise ApiError(
-                "This CLI does not advertise --model; omit model to use its native default",
-                400, "unsupported_parameter", param="model",
-            )
         has_system_prompt = "--system-prompt" in info.flags
         history = [
             item.model_dump() for item in request.messages
@@ -390,11 +396,24 @@ class CliRunner:
                 command.append("--system-prompt=" + instructions)
             if model:
                 command.append("--model=" + model)
-            output, _, code = await self._execute(
+            output, errors, code = await self._execute(
                 command, workspace, environment, prompt, self.settings.timeout_seconds,
                 check_events=True,
             )
         if code != 0:
+            rejected = _rejected_cli_option(output, errors, command)
+            if rejected == "--model":
+                raise ApiError(
+                    "CLI rejected --model; omit model and clear GIGACODE_API_DEFAULT_MODEL "
+                    "to use its native default",
+                    400, "unsupported_parameter", param="model",
+                )
+            if rejected:
+                raise ApiError(
+                    f"CLI rejected launcher option {rejected}. Set GIGACODE_API_COMMAND "
+                    "to the same executable used by the working portal.",
+                    503, "unsupported_cli_features",
+                )
             raise ApiError(
                 "CLI request failed. Check CLI login, model availability "
                 "and launcher compatibility.",

@@ -8,9 +8,11 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 import gigacode_api.runner as runner_module
+from gigacode_api.api import create_app
 from gigacode_api.config import Settings
 from gigacode_api.errors import ApiError
 from gigacode_api.runner import CliRunner, load_native_settings
@@ -66,6 +68,12 @@ model = next((arg.split('=', 1)[1] for arg in sys.argv if arg.startswith('--mode
 if mode == 'nonzero':
     print('private-token-do-not-expose', file=sys.stderr)
     raise SystemExit(7)
+if mode.startswith('option-error:'):
+    diagnostic = json.loads(mode[len('option-error:'):])
+    stream = sys.stdout if diagnostic.get('stdout') else sys.stderr
+    print(diagnostic['message'], file=stream)
+    print('private-token-do-not-expose', file=stream)
+    raise SystemExit(2)
 if mode == 'missing-result':
     print(json.dumps({'type': 'assistant', 'message': {'content': [
         {'type': 'text', 'text': 'partial'}]}}))
@@ -572,27 +580,118 @@ async def test_bounded_help_failure_falls_back_without_blocking_model(fake_cli, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("missing_flag", _CORE_HELP.split())
-async def test_known_missing_portal_flag_fails_before_model_request(fake_cli, missing_flag):
+async def test_incomplete_help_does_not_block_or_drop_portal_flags(fake_cli, missing_flag):
     fake_cli.help.write_text(_FULL_HELP.replace(missing_flag, ""))
+    runner = fake_cli.runner()
+    result = await runner.complete(request())
+    assert result.text == "Готово"
+    call = fake_cli.invocations()[0]
+    flags = {arg.split("=", 1)[0] for arg in call["args"] if arg.startswith("--")}
+    assert set(_CORE_HELP.split()) <= flags
+    assert call["args"][call["args"].index("--exclude-tools") + 1]
+    capabilities = await runner.capabilities()
+    assert capabilities["help_available"] is True
+    assert missing_flag not in capabilities["cli_flags"]
+
+
+@pytest.mark.asyncio
+async def test_model_override_is_forwarded_even_when_hidden_from_help(fake_cli):
+    fake_cli.help.write_text(_CORE_HELP)
+    runner = fake_cli.runner()
+    result = await runner.complete(request(model="requested-model"))
+    assert result.model == "requested-model"
+    assert "--model=requested-model" in fake_cli.invocations()[0]["args"]
+    assert (await runner.capabilities())["model"] is True
+    assert (await runner.complete(request())).model == "native-model"
+
+
+@pytest.mark.asyncio
+async def test_corporate_cli_hidden_exclude_tools_returns_success_through_http(fake_cli):
+    fake_cli.version.write_text("26.11.141")
+    fake_cli.help.write_text("--help --version --output-format --max-session-turns --model")
+    runner = fake_cli.runner()
+    app = create_app(Settings(command=str(fake_cli.command)), runner=runner)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        capabilities = await client.get("/v1/capabilities")
+        assert capabilities.status_code == 200
+        assert capabilities.json()["cli_version"] == "26.11.141"
+        assert "--exclude-tools" not in capabilities.json()["cli_flags"]
+        completion = await client.post(
+            "/v1/chat/completions", json=request(model="corporate-model").model_dump(),
+        )
+        assert completion.status_code == 200
+        assert completion.json()["choices"][0]["message"]["content"] == "Готово"
+        assert completion.json()["model"] == "corporate-model"
+    call = fake_cli.invocations()[0]
+    assert "--exclude-tools" in call["args"]
+    excluded = set(call["args"][call["args"].index("--exclude-tools") + 1].split(","))
+    assert {"shell", "write", "write_file", "run_shell_command", "read_file"} <= excluded
+    assert "--max-session-turns" in call["args"]
+    assert "--safe-mode" not in call["args"]
+    assert "--max-tool-calls" not in call["args"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message,stdout", [
+    ("Unknown argument: exclude-tools", False),
+    ("Unknown arguments: exclude-tools, unrelated-option", False),
+    ("Unknown option '--exclude-tools'", False),
+    ("error: unrecognized arguments: '--exclude-tools'", False),
+    ("\x1b[31m[error] Unknown options: --exclude-tools\x1b[0m", False),
+    ("Unknown argument: exclude-tools", True),
+])
+async def test_real_flag_rejection_is_reported_without_retry_or_raw_output(
+    fake_cli, message, stdout,
+):
+    fake_cli.help.write_text("--output-format --max-session-turns")
+    fake_cli.mode.write_text("option-error:" + json.dumps({"message": message, "stdout": stdout}))
     with pytest.raises(ApiError) as error:
         await fake_cli.runner().complete(request())
     assert error.value.code == "unsupported_cli_features"
     assert error.value.status_code == 503
-    assert missing_flag in str(error.value)
-    assert not fake_cli.capture.exists()
+    assert "--exclude-tools" in str(error.value)
+    assert "private-token" not in str(error.value)
+    calls = fake_cli.invocations()
+    assert len(calls) == 1
+    assert "--exclude-tools" in calls[0]["args"]
+    assert not Path(calls[0]["cwd"]).exists()
 
 
 @pytest.mark.asyncio
-async def test_model_override_is_not_silently_ignored_when_flag_is_unavailable(fake_cli):
+async def test_actual_hidden_model_flag_rejection_is_an_explicit_parameter_error(fake_cli):
     fake_cli.help.write_text(_CORE_HELP)
-    runner = fake_cli.runner()
+    fake_cli.mode.write_text("option-error:" + json.dumps({
+        "message": "error: unrecognized arguments: '--model=requested-model'",
+    }))
     with pytest.raises(ApiError) as error:
-        await runner.complete(request(model="requested-model"))
+        await fake_cli.runner().complete(request(model="requested-model"))
     assert error.value.code == "unsupported_parameter"
-    assert error.value.param == "model"
     assert error.value.status_code == 400
-    assert not fake_cli.capture.exists()
-    assert (await runner.complete(request())).model == "native-model"
+    assert error.value.param == "model"
+    assert "private-token" not in str(error.value)
+    assert "requested-model" not in str(error.value)
+    calls = fake_cli.invocations()
+    assert len(calls) == 1
+    assert "--model=requested-model" in calls[0]["args"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", [
+    "Unknown option: --unrelated-option",
+    "Unknown option: --mysterious-model",
+    "Provider says Unknown argument: exclude-tools",
+])
+async def test_unrelated_diagnostic_does_not_invent_launcher_option_rejection(fake_cli, message):
+    fake_cli.mode.write_text("option-error:" + json.dumps({"message": message}))
+    with pytest.raises(ApiError) as error:
+        await fake_cli.runner().complete(request(model="requested-model"))
+    assert error.value.code == "cli_request_failed"
+    assert error.value.status_code == 502
+    assert "private-token" not in str(error.value)
+    assert message not in str(error.value)
+    assert len(fake_cli.invocations()) == 1
 
 
 @pytest.mark.asyncio
