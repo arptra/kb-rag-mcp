@@ -15,7 +15,6 @@ class Settings(BaseModel):
     cli_version: str = "0.22.0"
     default_model: str | None = None
     default_reasoning_effort: str | None = None
-    api_key: str | None = Field(default=None, repr=False)
     host: str = "127.0.0.1"
     port: int = Field(default=8790, ge=1, le=65535)
     ssl_certfile: Path | None = None
@@ -37,7 +36,7 @@ class Settings(BaseModel):
             raise ValueError("Must be a nonempty value without NUL or newlines")
         return value
 
-    @field_validator("api_key", "default_model", "default_reasoning_effort")
+    @field_validator("default_model", "default_reasoning_effort")
     @classmethod
     def optional_nonempty(cls, value: str | None) -> str | None:
         if value is not None and (not value.strip() or "\0" in value):

@@ -20,9 +20,6 @@ export GIGACODE_API_SSL_CERTFILE="${GIGACODE_API_SSL_CERTFILE:-$API_DIR/certs/fu
 export GIGACODE_API_SSL_KEYFILE="${GIGACODE_API_SSL_KEYFILE:-$API_DIR/certs/privkey.pem}"
 # Пароль нужен только для зашифрованного приватного ключа.
 export GIGACODE_API_SSL_KEYFILE_PASSWORD="${GIGACODE_API_SSL_KEYFILE_PASSWORD:-}"
-# Пусто = автоматически создать/прочитать постоянный токен из .api-token рядом со скриптом.
-# Это токен нашего HTTP API; вход в модель выполняется отдельно через CLI.
-export GIGACODE_API_API_KEY="${GIGACODE_API_API_KEY:-}"
 
 export GIGACODE_API_TIMEOUT_SECONDS="${GIGACODE_API_TIMEOUT_SECONDS:-180}"
 export GIGACODE_API_PROBE_TIMEOUT_SECONDS="${GIGACODE_API_PROBE_TIMEOUT_SECONDS:-10}"
@@ -56,7 +53,7 @@ fi
 
 # Пустые optional-переменные означают отсутствие переопределения.
 for name in GIGACODE_API_DEFAULT_MODEL GIGACODE_API_DEFAULT_REASONING_EFFORT \
-  GIGACODE_API_SSL_KEYFILE_PASSWORD GIGACODE_API_SETTINGS_FILE GIGACODE_API_API_KEY; do
+  GIGACODE_API_SSL_KEYFILE_PASSWORD GIGACODE_API_SETTINGS_FILE; do
   [[ -n "${!name}" ]] || unset "$name"
 done
 
@@ -90,33 +87,6 @@ except ValidationError as exc:
 except ValueError as exc:
     raise SystemExit(str(exc)) from None
 PY
-
-if [[ -z "${GIGACODE_API_API_KEY:-}" ]]; then
-  # Файл содержит только токен: он не исполняется и не попадает в командную строку.
-  GIGACODE_API_API_KEY="$("$API_PYTHON" - "$API_DIR/.api-token" <<'PY'
-import fcntl
-import os
-import secrets
-import sys
-fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-with os.fdopen(fd, 'r+') as handle:
-    fcntl.flock(handle, fcntl.LOCK_EX)
-    os.fchmod(handle.fileno(), 0o600)
-    token = handle.read().strip()
-    if not token:
-        token = secrets.token_urlsafe(32)
-        handle.seek(0)
-        handle.truncate()
-        handle.write(token + '\n')
-        handle.flush()
-    if any(char.isspace() for char in token) or '\x00' in token:
-        raise SystemExit('Некорректный токен в .api-token; задайте GIGACODE_API_API_KEY или замените файл.')
-    print(token)
-PY
-  )"
-  export GIGACODE_API_API_KEY
-  printf 'Bearer-токен сохранён в %s/.api-token (права 0600).\n' "$API_DIR"
-fi
 
 if [[ "${1:-}" == --check ]]; then
   printf 'Настройки и HTTPS проверены. Вход в CLI, его версия и ответ модели этой проверкой не проверяются.\n'

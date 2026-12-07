@@ -54,8 +54,6 @@ def main() -> None:
         parser.error("; ".join(messages))
     except ValueError as exc:
         parser.error(str(exc))
-    if settings.host not in {"127.0.0.1", "::1", "localhost"} and not settings.api_key:
-        parser.error("Set GIGACODE_API_API_KEY before listening on a non-loopback interface")
     uvicorn.run(
         create_app(settings), host=settings.host, port=settings.port,
         ssl_certfile=settings.ssl_certfile, ssl_keyfile=settings.ssl_keyfile,

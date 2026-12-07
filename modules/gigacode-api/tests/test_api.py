@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from gigacode_api.api import create_app
+from gigacode_api.config import Settings
 from gigacode_api.errors import ApiError
 
 
@@ -46,7 +48,6 @@ class FakeRunner:
 def make_app(*, runner=None, **options):
     settings = SimpleNamespace(
         **{
-            "api_key": None,
             "max_request_bytes": 1024 * 1024,
             "max_concurrency": 1,
             "queue_timeout_seconds": 1,
@@ -93,24 +94,37 @@ async def test_complete_preserves_native_parameters_and_returns_openai_shape():
 
 
 @pytest.mark.asyncio
-async def test_health_is_public_other_endpoints_require_bearer():
-    app, runner = make_app(api_key="secret")
+@pytest.mark.parametrize("legacy_key", [None, "legacy-api-key"])
+@pytest.mark.parametrize("authorization", [None, "Bearer unrelated-token"])
+async def test_all_endpoints_are_public_even_with_legacy_api_key(
+    monkeypatch, legacy_key, authorization,
+):
+    for key in os.environ:
+        if key.startswith("GIGACODE_API_"):
+            monkeypatch.delenv(key)
+    if legacy_key is not None:
+        monkeypatch.setenv("GIGACODE_API_API_KEY", legacy_key)
+    settings = Settings.from_env()
+    assert "api_key" not in Settings.model_fields
+    assert "api_key" not in settings.model_dump()
+    runner = FakeRunner()
+    app = create_app(settings, runner)
+    headers = {} if authorization is None else {"Authorization": authorization}
     async with client_for(app) as client:
-        assert (await client.get("/health")).json() == {"status": "ok"}
-        for path in ("/v1/models", "/v1/capabilities", "/v1/unknown"):
-            response = await client.get(path)
-            assert response.status_code == 401
-            assert response.headers["www-authenticate"] == "Bearer"
-        denied = await client.post("/v1/chat/completions", json=prompt())
-        assert denied.status_code == 401
-        assert not runner.calls
-        assert (await client.get(
-            "/v1/models", headers={"Authorization": "Bearer wrong"},
-        )).status_code == 401
-        models = await client.get("/v1/models", headers={"Authorization": "Bearer secret"})
-        capabilities = await client.get(
-            "/v1/capabilities", headers={"Authorization": "Bearer secret"},
+        health = await client.get("/health", headers=headers)
+        models = await client.get("/v1/models", headers=headers)
+        capabilities = await client.get("/v1/capabilities", headers=headers)
+        completion = await client.post(
+            "/v1/chat/completions", json=prompt(), headers=headers,
         )
+        missing = await client.get("/v1/unknown", headers=headers)
+    for response in (health, models, capabilities, completion):
+        assert response.status_code == 200
+        assert "www-authenticate" not in response.headers
+    assert health.json() == {"status": "ok"}
+    assert missing.status_code == 404
+    assert "www-authenticate" not in missing.headers
+    assert len(runner.calls) == 1
     assert models.json()["data"][0]["id"] == "qwen-test"
     assert capabilities.json()["reasoning_effort"] == ["low", "high"]
 

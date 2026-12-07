@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import secrets
 import time
 import uuid
 from collections.abc import Awaitable
@@ -12,13 +11,10 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 from starlette.applications import Starlette
-from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException
-from starlette.middleware import Middleware
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
-from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .errors import ApiError
 from .schemas import ChatCompletionRequest
@@ -34,35 +30,11 @@ def _error_response(
     code: str,
     param: str | None = None,
 ) -> JSONResponse:
-    error_type = (
-        "authentication_error" if status_code == 401 else
-        "server_error" if status_code >= 500 else "invalid_request_error"
-    )
-    headers = {"WWW-Authenticate": "Bearer"} if status_code == 401 else None
+    error_type = "server_error" if status_code >= 500 else "invalid_request_error"
     return JSONResponse(
         {"error": {"message": message, "type": error_type, "param": param, "code": code}},
         status_code=status_code,
-        headers=headers,
     )
-
-
-class _BearerAuth:
-    """Pure ASGI middleware preserves receive/disconnect semantics."""
-
-    def __init__(self, app: ASGIApp, api_key: str | None) -> None:
-        self.app = app
-        self.expected = f"Bearer {api_key}".encode() if api_key else None
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and scope["path"] != "/health" and self.expected:
-            supplied = Headers(scope=scope).get("authorization", "").encode()
-            if not secrets.compare_digest(supplied, self.expected):
-                response = _error_response(
-                    "Invalid or missing API key", status_code=401, code="invalid_api_key",
-                )
-                await response(scope, receive, send)
-                return
-        await self.app(scope, receive, send)
 
 
 async def _read_json(request: Request, limit: int) -> Any:
@@ -202,7 +174,6 @@ def create_app(settings: Settings | None = None, runner: CliRunner | None = None
             Route("/v1/capabilities", capabilities),
             Route("/v1/chat/completions", chat_completions, methods=["POST"]),
         ],
-        middleware=[Middleware(_BearerAuth, api_key=config.api_key)],
         exception_handlers={
             ApiError: api_error,
             ClientDisconnect: disconnected,

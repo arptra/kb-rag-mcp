@@ -47,9 +47,9 @@ bash modules/gigacode-api/start-api.sh
 Для установки применяются ваши настройки pip/Nexus и корпоративного CA; при необходимости
 задайте `GIGACODE_API_PYTHON` — путь к Python 3.12+.
 
-Bearer-токен генерируется автоматически один раз и сохраняется рядом со скриптом
-в `.api-token` с правами `0600`. Файл исключён из Git. Токен используется повторно
-и не выводится в журнал. Заданный через окружение `GIGACODE_API_API_KEY` имеет приоритет.
+Все маршруты API доступны без токена и заголовка `Authorization` любому клиенту,
+который может подключиться к адресу сервера. Авторизация CLI у провайдера модели
+настраивается один раз на сервере.
 Пароль зашифрованного HTTPS-ключа передаётся через `GIGACODE_API_SSL_KEYFILE_PASSWORD`.
 
 Проверка настроек и пары сертификат/ключ без открытия порта:
@@ -58,7 +58,7 @@ Bearer-токен генерируется автоматически один �
 bash modules/gigacode-api/start-api.sh --check
 ```
 
-Эта команда также подготавливает окружение и токен. Она не запускает CLI и не проверяет
+Эта команда также подготавливает окружение. Она не запускает CLI и не проверяет
 его версию, вход или доступность модели. Параметры можно менять в начале скрипта
 или перед запуском через окружение, например:
 
@@ -72,12 +72,10 @@ GIGACODE_API_PORT=8791 GIGACODE_API_DEFAULT_REASONING_EFFORT=high \
 
 ```bash
 curl https://api.example.internal:8790/v1/chat/completions \
-  -H "Authorization: Bearer $(cat modules/gigacode-api/.api-token)" \
   -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"Привет!"}]}'
 ```
 
-При собственном токене используйте его вместо содержимого `.api-token`.
 Для корпоративного CA добавьте `--cacert /path/to/corporate-root-ca.pem`.
 Скрипт работает в foreground; остановка — `Ctrl+C`.
 
@@ -180,7 +178,7 @@ curl http://127.0.0.1:8790/v1/chat/completions \
 выбора CLI. Отсутствие ID в списке не запрещает передать его явно.
 
 Ошибки имеют форму `{"error":{"message":"...","type":"...","param":null,"code":"..."}}`.
-Некорректный запрос — 400, отсутствие API-токена — 401, превышение тела — 413,
+Некорректный запрос — 400, превышение тела — 413,
 таймаут очереди — 429, ошибка CLI — 502, недоступная/несовместимая версия — 503,
 таймаут генерации — 504. Сырые stdout/stderr и настройки с ключами в HTTP-ошибки не попадают.
 
@@ -195,7 +193,6 @@ curl http://127.0.0.1:8790/v1/chat/completions \
 | `GIGACODE_API_CLI_VERSION` | `0.22.0` | Ожидаемый точный вывод `--version` |
 | `GIGACODE_API_DEFAULT_MODEL` | Настройка CLI | Модель, если поле не передано в запросе |
 | `GIGACODE_API_DEFAULT_REASONING_EFFORT` | Настройка CLI | Усилие, если поле не передано |
-| `GIGACODE_API_API_KEY` | Не задан | Bearer-токен HTTP API, отдельный от авторизации модели |
 | `GIGACODE_API_HOST` | `127.0.0.1` | Интерфейс HTTP |
 | `GIGACODE_API_PORT` | `8790` | Порт HTTP |
 | `GIGACODE_API_SSL_CERTFILE` | Не задан | PEM-файл полной цепочки сертификатов для HTTPS |
@@ -220,16 +217,12 @@ CLI → переменная модели активного протокола 
 `ANTHROPIC_MODEL`, `GEMINI_MODEL` или `GOOGLE_MODEL`) → встроенный выбор CLI.
 При отсутствии поля API сохраняет нативный выбор CLI, включая привязку к endpoint.
 
-Для доступа из сети требуется токен; штатный launcher не запускается на внешнем
-интерфейсе без него. HTTPS можно включить непосредственно в сервисе или настроить
-на reverse proxy.
+Для доступа из сети укажите внешний интерфейс. HTTPS можно включить непосредственно
+в сервисе или настроить на reverse proxy.
 
 ```bash
-export GIGACODE_API_API_KEY='replace-with-a-long-random-token'
 .venv/bin/gigacode-api --host 0.0.0.0
 ```
-
-Тогда добавляйте `Authorization: Bearer ...` ко всем маршрутам кроме `/health`.
 
 ## HTTPS: полная цепочка и приватный ключ
 
@@ -242,7 +235,6 @@ export GIGACODE_API_API_KEY='replace-with-a-long-random-token'
 Запуск из каталога установленного модуля:
 
 ```bash
-export GIGACODE_API_API_KEY='replace-with-a-long-random-token'
 .venv/bin/gigacode-api --host 0.0.0.0 --port 8790 \
   --ssl-certfile /path/to/fullchain.pem \
   --ssl-keyfile /path/to/privkey.pem

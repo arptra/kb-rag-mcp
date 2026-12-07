@@ -219,12 +219,18 @@ def test_encrypted_key_without_valid_password_fails_without_binding_or_secret_le
         assert password not in captured.err + captured.out
 
 
-def test_tls_does_not_bypass_bearer_requirement_for_public_bind(launch, tls_material):
+@pytest.mark.parametrize("legacy_key", [None, "legacy-api-key"])
+@pytest.mark.parametrize("tls_enabled", [False, True])
+def test_public_bind_needs_no_api_key_even_with_legacy_env(
+    launch, tls_material, monkeypatch, legacy_key, tls_enabled,
+):
     invoke, state = launch
-    with pytest.raises(SystemExit) as failure:
-        invoke(
-            "--host", "0.0.0.0", "--ssl-certfile", tls_material.cert,
-            "--ssl-keyfile", tls_material.key,
-        )
-    assert failure.value.code == 2
-    assert not state.calls
+    if legacy_key is not None:
+        monkeypatch.setenv("GIGACODE_API_API_KEY", legacy_key)
+    args = ["--host", "0.0.0.0"]
+    if tls_enabled:
+        args.extend(["--ssl-certfile", tls_material.cert, "--ssl-keyfile", tls_material.key])
+    invoke(*args)
+    assert len(state.calls) == 1
+    assert state.calls[0][1]["host"] == "0.0.0.0"
+    assert "api_key" not in state.settings.model_dump()
