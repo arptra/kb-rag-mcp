@@ -55,7 +55,7 @@ def _rejected_cli_option(output: bytes, errors: bytes, command: list[str]) -> st
         match = _OPTION_ERROR.match(line.strip())
         if match:
             for name in re.findall(r"(?<![\w-])(?:--)?([a-z][a-z0-9-]*)(?![\w-])", match[1]):
-                option = "--" + name
+                option = "--" + str(name)
                 if option in passed:
                     return option
     return None
@@ -205,25 +205,47 @@ def _configured_models(config: dict[str, Any]) -> list[str]:
 
 
 def _has_tool_event(event: dict[str, Any]) -> bool:
-    if event.get("type") in {"tool_use", "tool_result"}:
-        return True
-    message = event.get("message", {})
-    if isinstance(message, dict):
-        if message.get("tool_calls"):
+    # Match the portal's event semantics: system/init.tools is a catalogue,
+    # not an invocation. Result payloads and literal text may describe tools.
+    if event.get("type") == "result":
+        return bool(event.get("permission_denials"))
+    native_types = {
+        "tool_use", "tool_call", "tool_result", "tool_response", "function_call",
+        "function_result", "input_json_delta", "response.function_call_arguments.delta",
+        "response.function_call_arguments.done",
+    }
+
+    def native(value: object) -> bool:
+        if isinstance(value, list):
+            return any(native(item) for item in value)
+        if not isinstance(value, dict):
+            return False
+        if any(isinstance(label, str) and label in native_types
+               for label in (value.get("type"), value.get("subtype"))):
             return True
-        content = message.get("content", [])
-        if isinstance(content, list) and any(
-            isinstance(item, dict) and item.get("type") in {"tool_use", "tool_result"}
-            for item in content
-        ):
+        if value.get("role") in ("tool", "function"):
             return True
-    wrapped = event.get("event")
-    if isinstance(wrapped, dict):
-        block = wrapped.get("content_block", {})
-        if isinstance(block, dict) and block.get("type") == "tool_use":
+        if any(value.get(key) for key in ("tool_calls", "function_call", "functionCall")):
             return True
-    # A session init should advertise no tools at all.
-    return event.get("type") == "system" and bool(event.get("tools"))
+        return any(native(value.get(key)) for key in (
+            "message", "content", "event", "content_block", "delta", "item", "parts",
+        ))
+
+    return native(event)
+
+
+def _text_parts(content: Any) -> list[str]:
+    """Accept textual assistant content used by both CLI variants, without parsing it."""
+    if isinstance(content, str):
+        return [content]
+    if isinstance(content, list):
+        return [text for item in content for text in _text_parts(item)]
+    if (
+        isinstance(content, dict) and content.get("type") in (None, "text", "output_text")
+        and isinstance(content.get("text"), str)
+    ):
+        return [content["text"]]
+    return []
 
 
 def _usage(value: Any) -> dict[str, int]:
@@ -435,7 +457,7 @@ class CliRunner:
             if not isinstance(event, dict):
                 continue
             if _has_tool_event(event):
-                raise ApiError("CLI exposed native tools", 502, "unexpected_native_tools")
+                raise ApiError("CLI emitted a native tool event", 502, "unexpected_native_tools")
             if isinstance(event.get("model"), str):
                 model = event["model"]
             if event.get("type") == "assistant":
@@ -443,13 +465,8 @@ class CliRunner:
                 if isinstance(message, dict):
                     if isinstance(message.get("model"), str):
                         model = message["model"]
-                    content = message.get("content", [])
-                    if isinstance(content, list):
-                        parts = [
-                            item["text"] for item in content
-                            if isinstance(item, dict) and item.get("type") == "text"
-                            and isinstance(item.get("text"), str)
-                        ]
+                    parts = _text_parts(message.get("content"))
+                    if parts:
                         usage = _usage(message.get("usage"))
                         # Qwen 0.22 synthesizes this assistant message on provider failure,
                         # then can still emit a successful result and exit with code zero.
@@ -477,9 +494,10 @@ class CliRunner:
             raise ApiError("CLI did not complete the request", 502, "cli_request_failed")
         if result.get("permission_denials"):
             raise ApiError("CLI attempted a native tool", 502, "unexpected_native_tools")
-        text = result.get("result")
-        if not isinstance(text, str) or not text:
-            text = "".join(assistant_text)
+        text = next((
+            text for key in ("result", "output", "response")
+            if (text := "".join(_text_parts(result.get(key))))
+        ), "".join(assistant_text))
         if not text:
             raise ApiError("CLI returned an empty answer", 502, "invalid_cli_output")
         if requested_model and model != requested_model:
@@ -516,7 +534,7 @@ class CliRunner:
                 return
             if isinstance(event, dict) and _has_tool_event(event):
                 raise ApiError(
-                    "CLI exposed native tools; the model-only invocation was stopped",
+                    "CLI emitted a native tool event; the model-only invocation was stopped",
                     502, "unexpected_native_tools",
                 )
 

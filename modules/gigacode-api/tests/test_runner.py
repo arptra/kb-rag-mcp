@@ -93,6 +93,10 @@ if mode == 'sleep':
 if mode.startswith('tool:'):
     print(mode[5:], flush=True)
     time.sleep(60)
+if mode.startswith('events:'):
+    for event in json.loads(mode[len('events:'):]):
+        print(json.dumps(event))
+    raise SystemExit(0)
 if mode == 'tool-no-newline':
     print(json.dumps({'type': 'result', 'subtype': 'success', 'result': 'answer'}))
     sys.stdout.write(json.dumps({'type': 'tool_use', 'name': 'read_file'}))
@@ -115,7 +119,10 @@ if mode == 'empty-result':
 if mode == 'mismatch':
     model = 'unexpected-model'
 print('a native startup banner')
-print(json.dumps({'type': 'system', 'subtype': 'init', 'tools': [], 'model': model}))
+print(json.dumps({'type': 'system', 'subtype': 'init', 'model': model, 'tools': [
+    'read_file', {'type': 'function_call', 'name': 'read_file', 'description': 'definition'},
+    {'type': 'function', 'function': {'name': 'run_shell_command'}},
+]}))
 print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False,
                   'result': 'Готово', 'session_id': 'session-test',
                   'usage': {'input_tokens': 12, 'output_tokens': 7}}))
@@ -386,18 +393,145 @@ async def test_output_budget_counts_stderr_and_stops_process(fake_cli):
 @pytest.mark.parametrize("event", [
     {"type": "tool_use", "name": "read_file"},
     {"type": "tool_result", "content": "private"},
-    {"type": "system", "subtype": "init", "tools": ["read_file"]},
+    {"type": "tool_call", "name": "read_file"},
+    {"type": "tool_response", "content": "private"},
+    {"type": "function_call", "name": "read_file"},
+    {"type": "function_result", "content": "private"},
+    {"type": "input_json_delta", "partial_json": '{"path":'},
+    {"type": "response.function_call_arguments.delta", "delta": '{"path":'},
+    {"type": "response.function_call_arguments.done", "arguments": '{"path":"file"}'},
+    {"type": "system", "subtype": "tool_call", "name": "read_file"},
+    {"role": "tool", "content": "private"},
+    {"role": "function", "content": "private"},
     {"type": "assistant", "message": {"tool_calls": [{"function": {"name": "shell"}}]}},
+    {"type": "assistant", "message": {"function_call": {"name": "shell"}}},
+    {"type": "assistant", "message": {"functionCall": {"name": "shell"}}},
     {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "shell"}]}},
     {"type": "stream_event", "event": {"type": "content_block_start",
                                          "content_block": {"type": "tool_use", "name": "shell"}}},
+    {"type": "stream_event", "event": {"delta": {"parts": [{"functionCall": {
+        "name": "read_file", "args": {"path": "file"},
+    }}]}}},
+    {"type": "stream_event", "item": {"type": "function_call", "name": "read_file"}},
+    {"type": "system", "subtype": "init", "tools": ["read_file"], "message": {
+        "content": [{"type": "tool_call", "name": "read_file"}],
+    }},
+    {"type": "result", "subtype": "success", "permission_denials": [{"tool_name": "read_file"}]},
 ])
 async def test_tool_event_guard_stops_running_process(fake_cli, event):
     fake_cli.mode.write_text("tool:" + json.dumps(event))
     with pytest.raises(ApiError) as error:
         await fake_cli.runner(timeout_seconds=2).complete(request())
     assert error.value.code == "unexpected_native_tools"
-    await assert_process_stopped(fake_cli.invocations()[0]["pid"])
+    call = fake_cli.invocations()[0]
+    await assert_process_stopped(call["pid"])
+    assert not Path(call["cwd"]).exists()
+
+
+@pytest.mark.asyncio
+async def test_corporate_init_tool_registry_does_not_block_http_completion(fake_cli):
+    fake_cli.version.write_text("26.11.141")
+    fake_cli.help.write_text("--output-format --max-session-turns --model")
+    app = create_app(Settings(command=str(fake_cli.command)), runner=fake_cli.runner())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions", json=request(model="corporate-model").model_dump(),
+        )
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "Готово"
+    assert response.json()["model"] == "corporate-model"
+    calls = fake_cli.invocations()
+    assert len(calls) == 1
+    assert "--exclude-tools" in calls[0]["args"]
+    assert not Path(calls[0]["cwd"]).exists()
+
+
+@pytest.mark.asyncio
+async def test_terminal_result_metadata_is_not_a_native_tool_call(fake_cli):
+    fake_cli.mode.write_text("events:" + json.dumps([
+        {"type": "system", "subtype": "init", "tools": [{
+            "type": "function_call", "name": "read_file",
+        }]},
+        {"type": "result", "subtype": "success", "result": "Final text",
+         "tool_calls": [{"name": "recorded-tool"}],
+         "content": {"type": "function_call", "name": "recorded-tool"}},
+    ]))
+    assert (await fake_cli.runner().complete(request())).text == "Final text"
+
+
+@pytest.mark.asyncio
+async def test_terminal_permission_denials_still_reject_a_tool_attempt(fake_cli):
+    fake_cli.mode.write_text("events:" + json.dumps([
+        {"type": "result", "subtype": "success", "result": "Partial text",
+         "permission_denials": [{"tool_name": "read_file", "tool_input": {"path": "private"}}]},
+    ]))
+    with pytest.raises(ApiError) as error:
+        await fake_cli.runner().complete(request())
+    assert error.value.code == "unexpected_native_tools"
+    call = fake_cli.invocations()[0]
+    await assert_process_stopped(call["pid"])
+    assert not Path(call["cwd"]).exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_assistant", [False, True])
+async def test_literal_tool_json_text_is_an_answer_not_an_event(fake_cli, in_assistant):
+    text = '{"type":"tool_use","name":"read_file","input":{"path":"file"}}'
+    events = []
+    if in_assistant:
+        events.append({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": text},
+        ]}})
+    events.append({"type": "result", "subtype": "success", "result": "" if in_assistant else text})
+    fake_cli.mode.write_text("events:" + json.dumps(events))
+    assert (await fake_cli.runner().complete(request())).text == text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", [
+    "Plain assistant text", {"text": "Plain assistant text"},
+    [{"type": "thinking", "text": "Private reasoning"},
+     {"type": "output_text", "text": "Plain assistant text"}],
+])
+async def test_assistant_string_and_text_object_fallbacks(fake_cli, content):
+    fake_cli.mode.write_text("events:" + json.dumps([
+        {"type": "assistant", "message": {"model": "requested-model", "content": content}},
+        {"type": "result", "subtype": "success"},
+    ]))
+    result = await fake_cli.runner().complete(request(model="requested-model"))
+    assert result.text == "Plain assistant text"
+    assert result.model == "requested-model"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["output", "response"])
+@pytest.mark.parametrize("content", [
+    "Native terminal text", [{"type": "output_text", "text": "Native terminal text"}],
+])
+async def test_terminal_output_and_response_text_aliases(fake_cli, field, content):
+    fake_cli.mode.write_text("events:" + json.dumps([
+        {"type": "result", "subtype": "success", field: content},
+    ]))
+    assert (await fake_cli.runner().complete(request())).text == "Native terminal text"
+
+
+@pytest.mark.asyncio
+async def test_provider_error_in_string_content_is_not_returned_as_success(fake_cli):
+    fake_cli.mode.write_text("events:" + json.dumps([
+        {"type": "assistant", "message": {
+            "content": "[API Error: private-provider-detail]", "stop_reason": None,
+            "usage": {"input_tokens": 0, "output_tokens": 0},
+        }},
+        {"type": "result", "subtype": "success", "result": ""},
+    ]))
+    with pytest.raises(ApiError) as error:
+        await fake_cli.runner().complete(request())
+    assert error.value.code == "cli_provider_error"
+    assert error.value.status_code == 502
+    assert "private-provider-detail" not in str(error.value)
+    assert not Path(fake_cli.invocations()[0]["cwd"]).exists()
 
 
 @pytest.mark.asyncio
@@ -570,8 +704,9 @@ async def test_unavailable_help_falls_back_to_portal_command(fake_cli, help_text
 @pytest.mark.parametrize("help_mode", ["sleep", "oversize"])
 async def test_bounded_help_failure_falls_back_without_blocking_model(fake_cli, help_mode):
     fake_cli.probe_options.write_text(json.dumps({"help_mode": help_mode}))
-    runner = fake_cli.runner(probe_timeout_seconds=0.3, max_output_bytes=1024)
-    result = await asyncio.wait_for(runner.complete(request()), timeout=3)
+    # Leave room for interpreter startup on macOS; the fake help sleeps for 60s.
+    runner = fake_cli.runner(probe_timeout_seconds=2, max_output_bytes=1024)
+    result = await asyncio.wait_for(runner.complete(request()), timeout=10)
     assert result.text == "Готово"
     call = fake_cli.invocations()[0]
     flags = {arg.split("=", 1)[0] for arg in call["args"] if arg.startswith("--")}
