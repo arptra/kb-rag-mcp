@@ -36,6 +36,18 @@
 с параметрами `model` и `reasoning_effort`, а также список моделей, Bearer-авторизацию,
 ограничение параллельных запросов, таймауты и отмену запусков CLI.
 
+Готовый [`start-api.sh`](modules/gigacode-api/start-api.sh) содержит все параметры
+в блоке `export`, сам подготавливает отдельное Python-окружение и постоянный API-токен.
+Положите свои `fullchain.pem` и `privkey.pem` в `modules/gigacode-api/certs/`
+или измените пути в скрипте, затем запустите:
+
+```bash
+bash modules/gigacode-api/start-api.sh
+```
+
+По умолчанию используется HTTPS на `0.0.0.0:8790`; модель и усилие берутся из настроек
+CLI. Подробнее — [готовый запуск](modules/gigacode-api/README.md#готовый-скрипт-с-export-и-https).
+
 Для HTTPS передаются два PEM-файла: `fullchain.pem` (сертификат сервера и промежуточные
 сертификаты) и `privkey.pem` (соответствующий приватный ключ):
 

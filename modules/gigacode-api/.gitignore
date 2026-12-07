@@ -5,6 +5,7 @@ __pycache__/
 dist/
 *.egg-info/
 .env
+.api-token
 certs/
 *.pem
 *.key
