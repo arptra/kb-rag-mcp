@@ -15,6 +15,7 @@
 
 - [план общего агентского сервиса и экспериментальный адаптер GigaCode для LangGraph](README.agent-service.md);
 - [агенты портала, установка и подключение модели](README.agents.md);
+- [самостоятельный API GigaCode/Qwen Code: выбор модели, усилия и HTTPS](modules/gigacode-api/README.md);
 
 - [текущее устройство module-aware анализа repository, lifecycle jobs и SSOT workflow](README.repository-analysis.md);
 - [evidence-backed граф Java/Spring-репозиториев для GigaCode](README.gigacode-graph.md);
@@ -27,6 +28,27 @@
 - [реестр скиллов, Git-синхронизация и отдельный MCP для GigaCode](README.skills.md).
 - [dev-режим: запись ошибок и исправления через GigaCode с подтверждениями](README.dev-debug.md).
 - [отдельный интерфейс Dev Console для наблюдения и исправлений](README.dev-console.md).
+
+## Самостоятельный API модели
+
+В [`modules/gigacode-api`](modules/gigacode-api/README.md) находится отдельный сервис
+без зависимостей от RAG и портала. Он предоставляет `POST /v1/chat/completions`
+с параметрами `model` и `reasoning_effort`, а также список моделей, Bearer-авторизацию,
+ограничение параллельных запросов, таймауты и отмену запусков CLI.
+
+Для HTTPS передаются два PEM-файла: `fullchain.pem` (сертификат сервера и промежуточные
+сертификаты) и `privkey.pem` (соответствующий приватный ключ):
+
+```bash
+PYTHONPATH=modules/gigacode-api/src .venv/bin/python -m gigacode_api \
+  --ssl-certfile /path/to/fullchain.pem \
+  --ssl-keyfile /path/to/privkey.pem
+```
+
+Пути также можно задать переменными `GIGACODE_API_SSL_CERTFILE` и
+`GIGACODE_API_SSL_KEYFILE`. Пара сертификат/ключ проверяется до запуска сервера;
+при ошибке TLS сервис не запускается. Подробнее о пароле ключа, корпоративном CA
+и доступе из сети — в [инструкции HTTPS](modules/gigacode-api/README.md#https-полная-цепочка-и-приватный-ключ).
 
 ## Архитектура
 
