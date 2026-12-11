@@ -8,6 +8,7 @@ import re
 import time
 
 from .common import digest, dump
+from .discovery import historical, repositories, seed_call
 from .sources import KB, available_checks, diagnostic_files, snapshot
 from .store import PROMPT_REV
 
@@ -42,7 +43,8 @@ class Coordinator:
     def __init__(self, case):
         self.c = case
         self.cfg = case.get("config")
-        self.sources = self.cfg["sources"]
+        self.sources = dict(self.cfg["sources"])
+        self.repo_locks = {}
         self.repos = case.path / "repos" / str(case.get("epoch"))
         self.repos.mkdir(parents=True, exist_ok=True)
         self.catalog = {}
@@ -108,22 +110,82 @@ class Coordinator:
         }
         if kind == "mcp" and s.get("read_tool"):
             entry["read_document"] = s["read_tool"]
+        self.catalog[name] = entry
         if kind == "git":
-            r = await self.action("*", "clone-" + name, name, {"action": "clone"})
-            if r["code"]:
-                self.reasons[name] = r["error"] or "не удалось клонировать"
-            else:
-                entry["version"] = r["version"]
-                entry["checks"] = list(available_checks(s, self.repos / name))
-                entry["new_test_files"] = bool(s.get("test_image"))
-                entry["revision"] = "настроенная ревизия" if s.get("revision") else "текущий HEAD"
+            entry["description"] = s.get("description", name)
+            entry["checks"] = list(s.get("checks", {}))
+            entry["checkout"] = "при первом чтении или тесте"
+        elif kind == "mcp" and not s.get("tool"):
+            result = await self.action("*", "discover-" + name, name, {"action": "discover"})
+            if result["code"]:
+                self.reasons[name] = result["error"]
+                return
+            entry["tools"] = result.get("tools", {})
+            if not entry["tools"]:
+                self.reasons[name] = "Сервер не объявил доступных инструментов чтения"
+            job = seed_call(s["server"], entry["tools"], initial)
+            if job:
+                result = await self.action("*", "index-" + name, name, job)
+                self.observe(name, result)
         elif kind in KB and s.get("role") != "history":
             r = await self.action(
                 "*", "index-" + name, name, {"action": "search", "query": initial}
             )
+            self.observe(name, r)
             if r["code"]:
                 self.reasons[name] = r["error"] or "ошибка поиска"
-        self.catalog[name] = entry
+
+    def observe(self, name, result):
+        if result["code"]:
+            return
+        candidates = result.get("repositories", {})
+        if self.sources[name]["kind"] == "graph_http":
+            try:
+                candidates = repositories(json.loads(result["out"]), name, "code_graph_search")
+            except ValueError:
+                return
+        for key, repo in candidates.items():
+            if key in self.sources:
+                continue
+            self.sources[key] = {"kind": "git", **repo}
+            self.catalog[key] = {
+                "kind": "git",
+                "description": repo["description"],
+                "remote": repo["url"],
+                "evidence": result["id"],
+                "checkout": "при первом чтении или тесте",
+            }
+
+    def checkout_result(self, name, result):
+        if result["code"]:
+            self.reasons[name] = result["error"] or "не удалось клонировать"
+            return
+        s = self.sources[name]
+        self.catalog[name].update(
+            version=result["version"],
+            checks=list(available_checks(s, self.repos / name)),
+            new_test_files=bool(s.get("test_image")),
+            revision=s.get("revision") or "текущий HEAD",
+            checkout=result["id"],
+        )
+
+    async def checkout(self, name):
+        async with self.repo_locks.setdefault(name, asyncio.Lock()):
+            if "version" not in self.catalog[name]:
+                result = await self.action("*", "clone-" + name, name, {"action": "clone"})
+                self.checkout_result(name, result)
+                if result["code"]:
+                    raise ValueError(f"{name}: {self.reasons[name]}")
+
+    def history(self, name, action):
+        s = self.sources[name]
+        if s["kind"] == "history_files" or s.get("role") == "history":
+            return True
+        return (
+            s["kind"] == "mcp"
+            and action.get("action") == "call"
+            and historical(s["server"], action["tool"])
+        )
 
     async def start(self):
         ticket = (self.c.path / "ticket.md").read_text()
@@ -200,7 +262,7 @@ class Coordinator:
     def evidence(self, q):
         items = []
         for row in self.c.rows(q["id"]):
-            if row["kind"] in {"plan", "split", "review"}:
+            if row["kind"] in {"plan", "split", "review", "discover"}:
                 continue
             r = self.c.receipt(row)
             if r:
@@ -213,6 +275,8 @@ class Coordinator:
                         out=r["out"][:1800],
                         version=r["version"],
                         owner=row["q"],
+                        repositories=list(r.get("repositories", {})),
+                        code_ref=r.get("code_ref"),
                     )
                 )
         return items
@@ -238,13 +302,34 @@ class Coordinator:
                 )
             },
             "ticket_context": self.c.get("ticket_context", "")[:1800],
-            "catalog": self.catalog,
+            "catalog": self.model_catalog(),
             "unavailable": self.reasons,
             "hypotheses": q["hypotheses"][-16:],
             "notes": q["notes"][-4:],
             "initial": [dict(e, out=e["out"][:650]) for e in initial[:48]],
             "evidence": recent[-10:],
         }
+
+    def model_catalog(self):
+        # Keep names and required arguments visible even for large MCP installations.
+        catalog = {}
+        for name, entry in self.catalog.items():
+            if "tools" not in entry:
+                catalog[name] = entry
+                continue
+            tools = {}
+            for tool, spec in entry["tools"].items():
+                schema = spec["schema"]
+                tools[tool] = {
+                    "description": spec["description"][:180],
+                    "required": schema.get("required", []),
+                    "arguments": {
+                        k: v.get("type", v.get("$ref", "")) if isinstance(v, dict) else ""
+                        for k, v in schema.get("properties", {}).items()
+                    },
+                }
+            catalog[name] = {**entry, "tools": tools}
+        return catalog
 
     def normalize(self, raw):
         if not isinstance(raw, dict):
@@ -264,14 +349,31 @@ class Coordinator:
         }
         if kind == "mcp" and self.sources[name].get("read_tool"):
             rules[kind].add("read")
+        if kind == "mcp" and "tools" in self.catalog[name]:
+            rules[kind] = {"call", "describe"}
         if act not in rules[kind] or (
-            self.sources[name].get("role") == "history" and act != "lookup"
+            self.sources[name].get("role") == "history" and act not in {"lookup", "call"}
         ):
             raise ValueError("действие не поддерживается источником")
         if kind == "git" and "version" not in self.catalog[name]:
             raise ValueError(self.reasons.get(name, "Git недоступен"))
         job = {"action": act}
-        if act == "test":
+        if act == "describe":
+            tool = phrase(raw, "tool")
+            if tool not in self.catalog[name]["tools"]:
+                raise ValueError("Выберите инструмент из каталога")
+            job["tool"] = tool
+            return name, job, [], [], "схема MCP-инструмента"
+        if act == "call":
+            tool = phrase(raw, "tool")
+            args = raw.get("arguments", {})
+            schema = self.catalog[name]["tools"].get(tool, {}).get("schema")
+            if schema is None or not isinstance(args, dict) or len(dump(args)) > 8000:
+                raise ValueError("Нужны имя доступного MCP-инструмента и JSON-аргументы")
+            if not set(schema.get("required", [])) <= args.keys():
+                raise ValueError(f"{tool}: обязательные аргументы {schema.get('required', [])}")
+            job.update(tool=tool, arguments=args)
+        elif act == "test":
             label = phrase(raw, "check")
             data = raw.get("input", {})
             if (
@@ -307,6 +409,8 @@ class Coordinator:
                 raise ValueError(f"{key}: требуются две разные версии или наблюдения")
             return [t.strip() for t in v]
 
+        if act == "call" and not raw.get("predictions") and not raw.get("hypotheses"):
+            return name, job, [], [], phrase(raw, "artifact")
         return name, job, pair("predictions"), pair("hypotheses"), phrase(raw, "artifact")
 
     def decide(self, q, d):
@@ -319,7 +423,14 @@ class Coordinator:
             if not isinstance(obj, dict):
                 raise ValueError("нужна ссылка на артефакт")
             row = table.get(phrase(obj, id_key))
-            if not row or row["kind"] in {"plan", "split", "review", "clone"}:
+            if not row or row["kind"] in {
+                "plan",
+                "split",
+                "review",
+                "clone",
+                "discover",
+                "describe",
+            }:
                 raise ValueError("нет инструментального артефакта по этому вопросу")
             res = self.c.receipt(row)
             quote = phrase(obj, "quote", 1200)
@@ -335,6 +446,7 @@ class Coordinator:
         if self.sources[rule_intent["source"]]["kind"] not in KB | {"git"} or rule["kind"] not in {
             "search",
             "read",
+            "call",
         }:
             raise ValueError("нужно исходное правило из документа или кода")
         kind = phrase(d, "kind")
@@ -344,11 +456,13 @@ class Coordinator:
         elif kind in {"component", "incident", "trace"}:
             code_row, code, code_intent = cited(d.get("code"))
             sha = code["version"]
-            if (
-                code_row["kind"] != "read"
-                or self.sources[code_intent["source"]]["kind"] != "git"
-                or not re.fullmatch(r"[a-f0-9]{40,64}", sha)
-            ):
+            if not (
+                (
+                    code_row["kind"] == "read"
+                    and self.sources[code_intent["source"]]["kind"] == "git"
+                )
+                or (kind == "trace" and code_row["kind"] == "call" and code.get("code_ref"))
+            ) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha):
                 raise ValueError("требуется чтение кода фиксированного SHA")
             if kind != "trace":
                 control = phrase(d, "control")
@@ -366,14 +480,30 @@ class Coordinator:
             if kind in {"incident", "trace"}:
                 hr, _, hi = cited(d.get("history"))
                 h = d["history"]["quote"]
-                hs = self.sources[hi["source"]]
+
+                operation = q["operation"] or phrase(d, "operation")
+                attempt = q["attempt"] or phrase(d, "attempt")
+                if not q["operation"] or not q["attempt"]:
+                    anchor = q["operation"] or phrase(d, "anchor")
+                    ticket = (self.c.path / "ticket.md").read_text()
+                    if (
+                        not anchor
+                        or anchor not in ticket
+                        or len(anchor) < 3
+                        or not re.search(r"\d", anchor)
+                        or anchor not in h
+                    ):
+                        raise ValueError(
+                            "Свяжите найденные ID с идентификатором из жалобы в той же записи аудита"
+                        )
+                    d = dict(d, operation=operation, attempt=attempt, anchor=anchor)
                 if (
                     "\n" in h
-                    or hr["kind"] != "lookup"
-                    or (hs["kind"] != "history_files" and hs.get("role") != "history")
+                    or hr["kind"] not in {"lookup", "call"}
+                    or not self.history(hi["source"], hi["action"])
                     or not all(
                         x and re.search(r"(?<![\w-])" + re.escape(x) + r"(?![\w-])", h)
-                        for x in (q["operation"], q["attempt"], sha)
+                        for x in (operation, attempt, sha)
                     )
                 ):
                     raise ValueError("нужна запись конкретной операции, попытки и SHA")
@@ -390,6 +520,7 @@ class Coordinator:
             fields.add("control")
         if kind in {"incident", "trace"}:
             fields.add("history")
+            fields.update(k for k in ("operation", "attempt", "anchor") if k in d)
         return {key: d[key] for key in fields}
 
     async def checks(self, q, reply):
@@ -405,6 +536,13 @@ class Coordinator:
         todo = []
         for raw in reply.get("checks", [])[:2] if isinstance(reply.get("checks"), list) else []:
             try:
+                name = phrase(raw, "source") if isinstance(raw, dict) else ""
+                if self.sources.get(name, {}).get("kind") == "git" and raw.get("action") in (
+                    "read",
+                    "search",
+                    "test",
+                ):
+                    await self.checkout(name)
                 name, job, pred, hyps, art = self.normalize(raw)
                 if (
                     job["action"] == "lookup"
@@ -420,18 +558,26 @@ class Coordinator:
                     historic = [
                         e
                         for e in self.evidence(q)
-                        if e["action"]["action"] == "lookup"
-                        and e["code"] == 0
-                        and (
-                            self.sources[e["source"]]["kind"] == "history_files"
-                            or self.sources[e["source"]].get("role") == "history"
-                        )
+                        if self.history(e["source"], e["action"]) and e["code"] == 0
                     ]
                     if (
                         self.sources[name]["kind"] != "git"
                         or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", revision)
                         or not any(
-                            all(v and v in line for v in (revision, q["operation"], q["attempt"]))
+                            revision in line
+                            and (
+                                (
+                                    q["operation"]
+                                    and q["operation"] in line
+                                    and (not q["attempt"] or q["attempt"] in line)
+                                )
+                                or (
+                                    phrase(raw, "anchor")
+                                    and phrase(raw, "anchor") in q["quote"]
+                                    and phrase(raw, "anchor") in line
+                                    and re.search(r"\d", phrase(raw, "anchor"))
+                                )
+                            )
                             for e in historic
                             for line in e["out"].splitlines()
                         )
@@ -474,6 +620,8 @@ class Coordinator:
         if todo:
             results = await asyncio.gather(*todo)
             for r in results:
+                if r.get("intent"):
+                    self.observe(r["intent"]["source"], r)
                 found |= bool(not r["code"] and r["out"].strip())
                 if r["code"]:
                     q["notes"].append(f"{r['id']}: {r['error']}; сменить источник, версии открыты")
@@ -540,6 +688,9 @@ class Coordinator:
                             )
                             self.c.event(q["id"], q["notes"][-1])
                         else:
+                            for key in ("operation", "attempt"):
+                                if not q[key] and key in d:
+                                    q[key] = d[key]
                             q.update(status="установлен", decision=d, missing="")
                             self.c.save(q)
                             return
@@ -569,8 +720,13 @@ class Coordinator:
             if q["stalls"] >= 2 or (
                 q["local"]
                 and not any(
-                    s["kind"] == "history_files" or s.get("role") == "history"
-                    for s in self.sources.values()
+                    s["kind"] == "history_files"
+                    or s.get("role") == "history"
+                    or any(
+                        historical(s.get("server", name), tool)
+                        for tool in self.catalog[name].get("tools", {})
+                    )
+                    for name, s in self.sources.items()
                 )
             ):
                 break
@@ -594,7 +750,22 @@ class Coordinator:
         await self.c.recover()
         if not self.c.get("split_done"):
             await self.start()
-        await asyncio.gather(*(self.source(n, self.c.get("initial_query")) for n in self.sources))
+        await asyncio.gather(
+            *(self.source(n, self.c.get("initial_query")) for n in list(self.sources))
+        )
+        # Rebuild catalogue entries from completed receipts before resuming the next plan.
+        for row in self.c.rows():
+            if row["kind"] not in {"call", "read", "search", "clone"}:
+                continue
+            result = self.c.receipt(row)
+            intent = json.loads(row["intent"])
+            name = intent["source"]
+            if result and name in self.sources:
+                if row["kind"] == "clone":
+                    self.checkout_result(name, result)
+                else:
+                    self.observe(name, result)
+        self.c.put("catalog", self.catalog)
+        await asyncio.gather(*(self.investigate(q) for q in self.c.questions()))
         self.c.put("catalog", self.catalog)
         self.c.put("unavailable", self.reasons | self.cfg.get("unmapped", {}))
-        await asyncio.gather(*(self.investigate(q) for q in self.c.questions()))

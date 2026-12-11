@@ -10,7 +10,6 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
-from importlib import resources
 from pathlib import Path
 
 from .common import LIMIT, clean, dump, proc
@@ -126,20 +125,51 @@ def remote(s, query, timeout):
         )
 
 
-def mcp(s, query, timeout, probe=False):
-    script = resources.files(__package__).joinpath("mcp_query.py").read_text()
+def mcp_request(source, action, timeout):
+    module_path = str(Path(__file__).parent.parent)
+    launcher = (
+        "import sys;sys.path.insert(0,sys.argv[1]);from investigator.mcp_query import main;main()"
+    )
     with tempfile.TemporaryDirectory() as work:
-        result = subprocess_result(
-            [s.get("python", sys.executable), "-c", script],
+        code, out, err = proc(
+            [source.get("python", sys.executable), "-c", launcher, module_path],
             work,
+            dump({"source": source, "action": action, "timeout": timeout}),
             timeout,
-            dump({"source": s, "query": query, "probe": probe}),
+            cap=2_000_000,
         )
-    result["command"] = ["MCP", s["server"], s["tool"], query]
-    if not result["code"]:
-        result["error"] = ""
-    result["version"] = s.get("version", "")
-    return result
+    command = ["MCP", source["server"], action.get("tool", "tools/list")]
+    if code:
+        return response(code=code, err=err or f"Ошибка MCP, код {code}", command=command)
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return response(
+            code=65,
+            err="Каталог или ответ MCP превысил лимит либо не является JSON",
+            command=command,
+        )
+    if "tools" in data:
+        return dict(response(", ".join(data["tools"]), command=command), tools=data["tools"])
+    return dict(
+        response(
+            data["text"],
+            command=command,
+            version=(data.get("code_ref") or {}).get("revision") or source.get("version", ""),
+        ),
+        repositories=data["repositories"],
+        code_ref=data.get("code_ref"),
+    )
+
+
+def mcp(s, query, timeout, probe=False):
+    if not s.get("tool"):
+        return mcp_request(s, {"action": "discover"}, timeout)
+    args = dict(s.get("arguments", {}))
+    args[s.get("query_field", "query")] = query
+    return mcp_request(
+        s, {"action": "probe" if probe else "call", "tool": s["tool"], "arguments": args}, timeout
+    )
 
 
 def git_args(*args):
@@ -173,6 +203,8 @@ def available_checks(s, root):
     if root:
         if (root / "gradlew").is_file():
             return {"test": ["./gradlew", "test"]}
+        if (root / "tests").is_dir() and any((root / "tests").glob("test_*.py")):
+            return {"test": [sys.executable, "-m", "unittest", "discover", "-s", "tests"]}
         if (root / "mvnw").is_file():
             return {"test": ["./mvnw", "test"]}
     return {}
@@ -311,6 +343,8 @@ def execute(s, root, job, version, timeout):
     if act == "clone":
         return prepare(s, root, timeout)
     if kind == "mcp":
+        if act in {"discover", "call", "describe"}:
+            return mcp_request(s, job, timeout)
         if act == "read":
             reader = dict(
                 s,
@@ -382,6 +416,10 @@ def probe(s, timeout=5):
             r = subprocess_result(git_args("ls-remote", "--", s["url"], "HEAD"), None, timeout)
         elif k == "mcp":
             r = mcp(s, "", timeout, probe=True)
+            if not r["code"] and "tools" in r:
+                return bool(r["tools"]), "Инструменты: " + (
+                    ", ".join(r["tools"]) or "доступных инструментов чтения нет"
+                )
         else:
             r = remote(s, "investigate-doctor", timeout)
         return not r["code"], "проверка чтения прошла" if not r["code"] else r["error"][

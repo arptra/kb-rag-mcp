@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
@@ -104,37 +105,59 @@ def config(path=None, repo=None):
     if not isinstance(sources, dict):
         raise ValueError("sources должен быть объектом с именованными источниками")
     if repo:
-        sources["workspace"] = {"kind": "git", "url": str(repo)}
-    # These are the server names and tool contracts shipped by the parent project.
+        sources["workspace"] = {"kind": "git", "url": str(Path(repo).expanduser().resolve())}
+    # Load connections from the launching harness once. Discovered checkouts are never profiles.
     settings = cfg.get("mcp_settings") or os.environ.get("INVESTIGATE_MCP_SETTINGS")
+    harness = Path.cwd()
+    giga_home = Path(os.environ.get("GIGACODE_HOME", Path.home() / ".gigacode"))
+    qwen_home = Path(os.environ.get("QWEN_HOME", Path.home() / ".qwen"))
     candidates = (
-        [Path(settings)]
+        [path.parent / Path(settings).expanduser()]
         if settings
         else [
-            Path.home() / ".gigacode/settings.json",
-            Path(os.environ.get("QWEN_HOME", Path.home() / ".qwen")) / "settings.json",
+            qwen_home / "settings.json",
+            giga_home / "settings.json",
+            harness / ".mcp.json",
+            harness / ".qwen/settings.json",
+            harness / ".gigacode/settings.json",
         ]
     )
+    connections = {}
+    scopes = []
     for entry in candidates:
-        file = (path.parent / entry.expanduser()).resolve()
-        if not file.exists():
+        file = entry.resolve()
+        if not file.is_file():
             if settings:
                 raise ValueError(f"Файл mcp_settings отсутствует: {file}")
             continue
-        for name in read_json(file).get("mcpServers", {}):
-            tools = {"corporate-kb": "kb_search", "repository-graph": "code_graph_search"}
-            if name in tools and name not in sources:
-                sources[name] = {
-                    "kind": "mcp",
-                    "settings": str(file),
-                    "server": name,
-                    "tool": tools[name],
-                }
-            elif name not in sources:
-                cfg.setdefault("unmapped", {})[name] = (
-                    "не назначен инструмент поиска для этого сервера"
-                )
-        break
+        doc = read_json(file)
+        scopes.append(doc.get("mcp", {}))
+        for name, server in doc.get("mcpServers", {}).items():
+            if isinstance(server, dict):
+                connections[name] = (file, server)
+    for name, (file, server) in connections.items():
+        alias = name if ID.fullmatch(name) else "mcp-" + digest(name)[:12]
+        if alias in sources:
+            continue
+        if any(
+            (
+                scope.get("allowed") is not None
+                and not any(fnmatch.fnmatchcase(name, pat) for pat in scope["allowed"])
+            )
+            or any(fnmatch.fnmatchcase(name, pat) for pat in scope.get("excluded", []))
+            for scope in scopes
+        ):
+            cfg.setdefault("unmapped", {})[alias] = "отключён правилами mcp.allowed/excluded"
+            continue
+        if server.get("disabled"):
+            cfg.setdefault("unmapped", {})[alias] = "выключен в профиле MCP"
+            continue
+        sources[alias] = {
+            "kind": "mcp",
+            "settings": str(file),
+            "server": name,
+            "harness": str(harness),
+        }
     for name, s in sources.items():
         if not ID.fullmatch(name) or not isinstance(s, dict) or s.get("kind") not in KINDS:
             raise ValueError(f"Неверное имя или тип источника: {name}")
@@ -162,11 +185,11 @@ def config(path=None, repo=None):
         if s.get("role", "") == "history" and s["kind"] not in {"lookup", "history_files", "mcp"}:
             raise ValueError("Исторический источник должен читать записи операции")
     for k, default, maximum in (
-        ("rounds", 6, 40),
+        ("rounds", 12, 40),
         ("workers", 3, 32),
         ("timeout", 90, 3600),
         ("case_seconds", 1200, 86400),
-        ("checks_per_question", 12, 100),
+        ("checks_per_question", 24, 100),
     ):
         v = cfg.setdefault(k, default)
         if type(v) is not int or not 1 <= v <= maximum:

@@ -8,7 +8,7 @@ import time
 import uuid
 from pathlib import Path
 
-from .common import CASE_HOME, ID, clean, cli_info, config, dump, proc, write
+from .common import CASE_HOME, ID, clean, cli_info, config, dump, write
 from .engine import Coordinator
 from .report import render, status
 from .sources import probe
@@ -28,7 +28,9 @@ def parser():
         "--smoke", action="store_true", help="проверить живой ответ модели на нейтральный запрос"
     )
     r = sub.add_parser("run")
-    r.add_argument("--ticket", type=Path, required=True)
+    complaint = r.add_mutually_exclusive_group(required=True)
+    complaint.add_argument("--ticket", type=Path)
+    complaint.add_argument("--complaint", help="текст жалобы")
     r.add_argument("--repo", type=Path, help="добавить локальный Git-репозиторий")
     r.add_argument("--max-workers", type=int)
     for cmd in ("status", "resume", "amend"):
@@ -41,14 +43,6 @@ def parser():
                 "--ticket", type=Path, required=True, help="полная исправленная версия тикета"
             )
     return p
-
-
-def local_repo():
-    try:
-        code, out, _ = proc(["git", "rev-parse", "--show-toplevel"], None, timeout=3)
-        return Path(out.strip()) if not code else None
-    except OSError:
-        return None
 
 
 def ticket_text(file):
@@ -81,7 +75,9 @@ def doctor(cfg, smoke):
     for name, why in cfg.get("unmapped", {}).items():
         print(f"{name}: пропущен · {why}")
     if not cfg["sources"]:
-        print("Источники не настроены. run --repo добавляет локальную копию Git.")
+        print(
+            "MCP не найдены. Проверьте папку харнеса и его действующий профиль (INVESTIGATE_MCP_SETTINGS)."
+        )
     if smoke and info["available"]:
         r = model(cfg["cli"], "smoke", {}, min(30, cfg["timeout"]))
         ok = not r["code"] and json.loads(r["out"]).get("ok") is True
@@ -102,21 +98,28 @@ def main():
             if a.cmd == "doctor":
                 return doctor(cfg, a.smoke)
             if not cfg["sources"]:
-                local = local_repo()
-                if local:
-                    cfg["sources"]["workspace"] = {"kind": "git", "url": str(local)}
+                raise ValueError(
+                    "Не обнаружены источники расследования. Запустите investigate doctor из папки харнеса или укажите его действующий профиль в INVESTIGATE_MCP_SETTINGS."
+                )
             if a.max_workers is not None:
                 if not 1 <= a.max_workers <= 32:
                     raise ValueError("max-workers должен быть от 1 до 32")
                 cfg["workers"] = a.max_workers
-            ticket = ticket_text(a.ticket)
+            ticket = ticket_text(a.ticket) if a.ticket else clean(a.complaint).strip()
+            if not ticket or len(ticket.encode()) > 500_000:
+                raise ValueError("Нужна непустая жалоба до 500 КБ")
             info = cli_info(cfg)
             if not info["available"]:
                 raise ValueError(
                     info["reason"] + ". Проверьте investigate doctor или задайте INVESTIGATE_CLI."
                 )
             cfg["cli"]["command"] = info["path"]
-            slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", a.ticket.stem).strip("-")[:35] or "case"
+            slug = (
+                re.sub(r"[^a-zA-Z0-9_-]+", "-", (a.ticket.stem if a.ticket else "case")).strip("-")[
+                    :35
+                ]
+                or "case"
+            )
             path = home / (slug + "-" + uuid.uuid4().hex[:12])
             c = Case(path, cfg["workers"], create=True)
             with c.lock():
