@@ -179,5 +179,8 @@ if __name__ == "__main__":
         print("--output-format text; stdin JSON")
     else:
         instructions, raw = sys.stdin.read().split("\nJSON вход:\n", 1)
+        if "ticket" in json.loads(raw) and (gate := os.environ.get("SCENARIO_RELEASE_SPLIT")):
+            while not Path(gate).exists():
+                time.sleep(0.05)
         time.sleep(0.12)
         print(json.dumps(answer(json.loads(raw), instructions), ensure_ascii=False))

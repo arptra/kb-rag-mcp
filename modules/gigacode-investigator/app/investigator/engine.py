@@ -55,7 +55,12 @@ class Coordinator:
             qid,
             tag,
             role,
-            {"role": role, "input_hash": digest(payload), "instructions": PROMPT_REV},
+            {
+                "role": role,
+                "input_hash": digest(payload),
+                "instructions": PROMPT_REV,
+                "redirect": tag.startswith("redirect-"),
+            },
             {
                 "type": "model",
                 "cli": self.cfg["cli"],
@@ -86,6 +91,7 @@ class Coordinator:
         )
         intent = {
             "source": name,
+            "source_label": source.get("description", name) if source["kind"] == "git" else name,
             "action": job,
             "predictions": predictions or [],
             "hypotheses": hypotheses or [],
@@ -693,6 +699,7 @@ class Coordinator:
                                     q[key] = d[key]
                             q.update(status="установлен", decision=d, missing="")
                             self.c.save(q)
+                            self.c.event(q["id"], "Вывод подтверждён проверяющим")
                             return
                     else:
                         q["notes"].append(
@@ -741,15 +748,20 @@ class Coordinator:
                 q["notes"][-1] if q["notes"] else q["criterion"]
             ) or "Нужна запись исходной операции"
         self.c.save(q)
+        self.c.event(q["id"], "Частичный результат · " + q["missing"])
 
     async def run(self):
         if self.c.get("instructions") != PROMPT_REV:
             raise ValueError(
                 "Для продолжения нужна версия инструкций, зафиксированная в state.sqlite"
             )
-        await self.c.recover()
+        if any(not row["result"] for row in self.c.rows()):
+            self.c.stage("Восстанавливаю результаты прерванных проверок")
+            await self.c.recover()
         if not self.c.get("split_done"):
+            self.c.stage("Разбор жалобы")
             await self.start()
+        self.c.stage("Поиск по подключённым источникам")
         await asyncio.gather(
             *(self.source(n, self.c.get("initial_query")) for n in list(self.sources))
         )
@@ -766,6 +778,7 @@ class Coordinator:
                 else:
                     self.observe(name, result)
         self.c.put("catalog", self.catalog)
+        self.c.stage("Проверка гипотез по вопросам")
         await asyncio.gather(*(self.investigate(q) for q in self.c.questions()))
         self.c.put("catalog", self.catalog)
         self.c.put("unavailable", self.reasons | self.cfg.get("unmapped", {}))

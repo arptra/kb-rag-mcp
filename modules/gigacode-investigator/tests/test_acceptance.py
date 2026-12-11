@@ -155,6 +155,8 @@ class Cases(unittest.TestCase):
         self.assertNotEqual(git(repo, "rev-parse", "HEAD"), h.sha)
         output = h.run()
         self.assertIn("Ранний вывод отклонён", output)
+        self.assertIn("Клонирую репозиторий · service", output)
+        self.assertIn("Запускаю проверку · service · fixture", output)
         q = h.status()["questions"]
         self.assertEqual(["rule", "incident"], [v["decision"]["kind"] for v in q])
         rows = h.journal()
@@ -234,11 +236,65 @@ class Cases(unittest.TestCase):
             before = [r["id"] for row, r in h.journal() if row["kind"] == "test"]
             os.kill(child.pid, signal.SIGKILL)
             child.wait()
+        stopped = h.status()
+        self.assertEqual(stopped["state"], "прервано")
+        self.assertFalse(stopped["active"])
         r = call([*h.base_cmd, "resume", h.case.name])
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertEqual(h.status()["questions"][1]["decision"]["kind"], "incident")
         self.assertEqual(before, [r["id"] for row, r in h.journal() if row["kind"] == "test"])
         self.assertEqual(len(before), 1)
+
+    def test_live_status_while_background_worker_is_waiting(self):
+        h = Harness(self.base)
+        cfg = json.loads(h.cfg.read_text())
+        cfg["timeout"] = 20
+        h.cfg.write_text(json.dumps(cfg))
+        gate = self.base / "release-split"
+        started = call(
+            [*h.base_cmd, "run", "--ticket", str(h.ticket), "--background"],
+            env=dict(os.environ, SCENARIO_RELEASE_SPLIT=str(gate)),
+        )
+        self.assertEqual(started.returncode, 0, started.stderr)
+        self.assertIn("Дело: " + h.case.name, started.stdout)
+        log = h.case / "progress.log"
+        try:
+            until = time.monotonic() + 13
+            while "Разбираю жалобу на вопросы · GigaCode · ожидание" not in log.read_text():
+                self.assertLess(time.monotonic(), until, log.read_text())
+                time.sleep(0.1)
+            result = call([*h.base_cmd, "status", "--json", "--wait", "1"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            live = json.loads(result.stdout)
+            self.assertEqual((live["state"], live["stage"]), ("работает", "Разбор жалобы"))
+            self.assertEqual(live["case"], h.case.name)
+            self.assertEqual(live["active"][0]["action"], "split")
+            self.assertGreaterEqual(live["active"][0]["elapsed_seconds"], 1)
+            self.assertIsNone(live["report"])
+        finally:
+            gate.touch()
+        watch = call([*h.base_cmd, "status", "--watch"])
+        self.assertEqual(watch.returncode, 0, watch.stderr)
+        self.assertIn("Обработано вопросов: 2/2", watch.stdout)
+        self.assertIn("Отчёт:", watch.stdout)
+        self.assertEqual(h.status()["active"], [])
+
+    def test_background_startup_failure_is_visible(self):
+        h = Harness(self.base)
+        cfg = json.loads(h.cfg.read_text())
+        cfg["cli"]["command"] = str(self.base / "absent-cli")
+        h.cfg.write_text(json.dumps(cfg))
+        started = call([*h.base_cmd, "run", "--ticket", str(h.ticket), "--background"])
+        self.assertEqual(started.returncode, 0, started.stderr)
+        done = call([*h.base_cmd, "status", "--watch"])
+        self.assertIn("Ошибка расследования", done.stdout)
+        self.assertEqual(h.status()["state"], "ошибка")
+        self.assertIsNone(h.status()["report"])
+        (self.base / "absent-cli").symlink_to(self.base / "scenario-cli")
+        resumed = call([*h.base_cmd, "resume", h.case.name, "--background"])
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        finished = call([*h.base_cmd, "status", "--watch"])
+        self.assertIn("Обработано вопросов: 2/2", finished.stdout)
 
 
 if __name__ == "__main__":

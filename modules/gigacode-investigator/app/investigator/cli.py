@@ -1,8 +1,11 @@
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import re
+import sqlite3
+import subprocess
 import sys
 import time
 import uuid
@@ -10,9 +13,10 @@ from pathlib import Path
 
 from .common import CASE_HOME, ID, clean, cli_info, config, dump, write
 from .engine import Coordinator
-from .report import render, status
+from .progress import INTERVAL, RUNNING, heartbeat, show, snapshot
+from .report import render
 from .sources import probe
-from .store import PROMPT_REV, Case
+from .store import MODULE, PROMPT_REV, Case
 from .worker import model
 
 
@@ -33,11 +37,26 @@ def parser():
     complaint.add_argument("--complaint", help="текст жалобы")
     r.add_argument("--repo", type=Path, help="добавить локальный Git-репозиторий")
     r.add_argument("--max-workers", type=int)
+    r.add_argument("--background", action="store_true", help="вернуть ID сразу и вести дело в фоне")
     for cmd in ("status", "resume", "amend"):
         a = sub.add_parser(cmd)
-        a.add_argument("case_id")
         if cmd == "status":
-            a.add_argument("--json", action="store_true")
+            a.add_argument("case_id", nargs="?", help="по умолчанию последнее начатое дело")
+            style = a.add_mutually_exclusive_group()
+            style.add_argument("--json", action="store_true")
+            style.add_argument("--watch", action="store_true", help="следить до завершения")
+            a.add_argument(
+                "--wait",
+                type=int,
+                default=0,
+                metavar="СЕК",
+                help="ждать следующего события до 60 секунд",
+            )
+        else:
+            a.add_argument("case_id")
+        if cmd == "resume":
+            a.add_argument("--background", action="store_true", help="продолжить дело в фоне")
+            a.add_argument("--coordinator-fd", type=int, help=argparse.SUPPRESS)
         if cmd == "amend":
             a.add_argument(
                 "--ticket", type=Path, required=True, help="полная исправленная версия тикета"
@@ -54,16 +73,120 @@ def ticket_text(file):
     return ticket
 
 
+async def work(c):
+    ticker = asyncio.create_task(heartbeat(c))
+    try:
+        if not c.get("cli_version"):
+            c.stage("Проверяю доступность GigaCode CLI")
+            cfg = c.get("config")
+            info = await asyncio.to_thread(cli_info, cfg)
+            if not info["available"]:
+                raise ValueError(
+                    info["reason"] + ". Проверьте investigate doctor или задайте INVESTIGATE_CLI."
+                )
+            cfg["cli"]["command"] = info["path"]
+            c.put("config", cfg)
+            c.put("cli_version", info["version"] or "неизвестна")
+        await Coordinator(c).run()
+    finally:
+        ticker.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await ticker
+
+
 def advance(c):
     if c.get("status") == "готово":
         print(c.path / "report.md")
         return
     c.put("status", "работает")
     c.deadline = c.get("deadline")
-    asyncio.run(Coordinator(c).run())
-    render(c)
-    c.put("status", "готово")
-    print("Отчёт:", c.path / "report.md", flush=True)
+    try:
+        asyncio.run(work(c))
+        c.stage("Собираю итоговый отчёт")
+        render(c)
+        c.event("*", f"Отчёт: {c.path / 'report.md'}")
+        c.put("status", "готово")
+    except KeyboardInterrupt:
+        c.event("*", "Расследование прервано")
+        c.put("status", "прервано")
+        raise
+    except Exception as exc:
+        c.event("*", "Ошибка расследования · " + str(exc))
+        c.put("status", "ошибка")
+        raise
+
+
+def latest(home):
+    cases = []
+    for path in home.glob("*/state.sqlite"):
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
+            ).fetchone():
+                continue
+            row = db.execute("SELECT v FROM meta WHERE k='created'").fetchone()
+            if row:
+                cases.append((float(json.loads(row[0])), path.parent.name))
+    if not cases:
+        raise ValueError("В этом каталоге ещё нет дел. Запустите investigate run.")
+    return max(cases)[1]
+
+
+def wait_status(c, state, seconds):
+    end = time.monotonic() + seconds
+    while state["state"] in RUNNING:
+        left = end - time.monotonic()
+        if left <= 0:
+            break
+        time.sleep(min(0.25, left))
+        if c.get("last_event") != state["last_event"] or not c.owned():
+            updated = snapshot(c)
+            if updated["state"] != state["state"] or updated["last_event"] != state["last_event"]:
+                return updated
+    return snapshot(c)
+
+
+def display(c, args):
+    if not 0 <= args.wait <= 60:
+        raise ValueError("--wait принимает число секунд от 0 до 60")
+    state = snapshot(c)
+    if args.wait:
+        state = wait_status(c, state, args.wait)
+    if args.json:
+        print(json.dumps(state, ensure_ascii=False))
+        return
+    while True:
+        show(state, show_questions=not args.watch)
+        if not args.watch or state["state"] not in RUNNING:
+            return
+        state = wait_status(c, state, INTERVAL)
+
+
+def launch_background(c, lock):
+    try:
+        with (c.path / "progress.log").open("a") as log:
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    MODULE,
+                    "--home",
+                    str(c.path.parent),
+                    "resume",
+                    c.path.name,
+                    "--coordinator-fd",
+                    str(lock.fileno()),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=log,
+                start_new_session=True,
+                pass_fds=(lock.fileno(),),
+            )
+    except OSError as exc:
+        c.event("*", "Ошибка запуска · " + str(exc))
+        c.put("status", "ошибка")
+        raise
+    print(f"Ход расследования: investigate status {c.path.name} --watch", flush=True)
 
 
 def doctor(cfg, smoke):
@@ -94,6 +217,8 @@ def main():
         if a.cmd in {"run", "doctor"}:
             if a.config and not a.config.is_file():
                 raise ValueError("Указанный файл конфигурации не найден")
+            if a.cmd == "run":
+                print("Читаю настройки источников расследования…", flush=True)
             cfg = config(a.config, getattr(a, "repo", None))
             if a.cmd == "doctor":
                 return doctor(cfg, a.smoke)
@@ -108,12 +233,6 @@ def main():
             ticket = ticket_text(a.ticket) if a.ticket else clean(a.complaint).strip()
             if not ticket or len(ticket.encode()) > 500_000:
                 raise ValueError("Нужна непустая жалоба до 500 КБ")
-            info = cli_info(cfg)
-            if not info["available"]:
-                raise ValueError(
-                    info["reason"] + ". Проверьте investigate doctor или задайте INVESTIGATE_CLI."
-                )
-            cfg["cli"]["command"] = info["path"]
             slug = (
                 re.sub(r"[^a-zA-Z0-9_-]+", "-", (a.ticket.stem if a.ticket else "case")).strip("-")[
                     :35
@@ -122,36 +241,33 @@ def main():
             )
             path = home / (slug + "-" + uuid.uuid4().hex[:12])
             c = Case(path, cfg["workers"], create=True)
-            with c.lock():
+            with c.lock() as lock:
                 c.put("config", cfg)
                 c.put("epoch", 1)
                 c.put("created", time.time())
                 c.put("deadline", time.time() + cfg["case_seconds"])
                 c.put("instructions", PROMPT_REV)
-                c.put("cli_version", info["version"])
+                c.put("status", "запускается")
                 c.put("ticket_context", ticket[:1800])
                 write(c.path / "ticket.md", ticket)
                 print("Дело:", c.path.name, flush=True)
-                advance(c)
+                print("Журнал:", c.path / "progress.log", flush=True)
+                c.stage("Запуск координатора")
+                if a.background:
+                    launch_background(c, lock)
+                else:
+                    advance(c)
         else:
+            if a.cmd == "status" and a.case_id is None:
+                a.case_id = latest(home)
             if not ID.fullmatch(a.case_id):
                 raise ValueError("Неверный ID дела")
             c = Case(home / a.case_id)
             if a.cmd == "status":
-                state = status(c)
-                if a.json:
-                    print(json.dumps(state, ensure_ascii=False))
-                else:
-                    print(state["case"], state["state"])
-                    for q in state["questions"]:
-                        print(f"{q['id']} · {q['status']} · {q['quote'][:160]}")
-                    for t in state["active"]:
-                        print(f"{t['question']} · {t['action']} · {t['id']}")
-                    if state["report"]:
-                        print(state["report"])
+                display(c, a)
                 return 0
             c.slots = asyncio.Semaphore(c.get("config")["workers"])
-            with c.lock():
+            with c.lock(getattr(a, "coordinator_fd", None)) as lock:
                 if a.cmd == "amend":
                     revised = ticket_text(a.ticket)
                     old = (c.path / "ticket.md").read_text()
@@ -179,11 +295,18 @@ def main():
                             raise
                 if c.get("ticket_text"):
                     write(c.path / "ticket.md", c.get("ticket_text"))
-                advance(c)
+                if a.cmd == "resume" and a.background and c.get("status") != "готово":
+                    c.put("status", "запускается")
+                    c.stage("Возобновляю расследование")
+                    launch_background(c, lock)
+                else:
+                    advance(c)
         return 0
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print("Ошибка:", clean(str(exc)), file=sys.stderr)
         return 2
     except KeyboardInterrupt:
+        if a.cmd == "status":
+            return 130
         print("Прервано. Для продолжения используйте resume с ID дела.", file=sys.stderr)
         return 130

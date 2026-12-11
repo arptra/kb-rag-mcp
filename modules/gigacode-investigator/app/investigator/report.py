@@ -4,28 +4,6 @@ import shlex
 from .common import dump, write
 
 
-def status(c):
-    rows = c.rows()
-    tasks = [
-        {
-            "id": r["id"],
-            "question": r["q"],
-            "action": r["kind"],
-            "source": json.loads(r["intent"]).get("source", "GigaCode"),
-        }
-        for r in rows
-        if not r["result"]
-    ]
-    return {
-        "case": c.path.name,
-        "state": c.get("status"),
-        "questions": c.questions(),
-        "active": tasks,
-        "attempts": len(rows),
-        "report": str(c.path / "report.md") if (c.path / "report.md").exists() else None,
-    }
-
-
 def render(c):
     lines = [
         f"# Расследование {c.path.name}",

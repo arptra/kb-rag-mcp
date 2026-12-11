@@ -1,0 +1,136 @@
+"""Public progress from coordinator events and durable attempt start/finish records."""
+
+import asyncio
+import json
+import time
+
+from .common import clean
+
+INTERVAL = 5
+RUNNING = {"запускается", "работает"}
+ACTIONS = {
+    "split": "Разбираю жалобу на вопросы",
+    "plan": "Выбираю следующую проверку",
+    "review": "Проверяю вывод по доказательствам",
+    "discover": "Получаю список инструментов MCP",
+    "describe": "Читаю схему инструмента MCP",
+    "call": "Вызываю инструмент MCP",
+    "clone": "Клонирую репозиторий",
+    "search": "Ищу в источнике",
+    "lookup": "Проверяю запись",
+    "read": "Читаю файл или документ",
+    "test": "Запускаю проверку",
+}
+
+
+def brief(value, limit=120):
+    return " ".join(clean(str(value)).split())[:limit]
+
+
+def describe(kind, intent):
+    job = intent.get("action", {})
+    verb = ACTIONS.get(kind, kind)
+    if kind == "review" and intent.get("redirect"):
+        verb = "Ищу другой способ проверить гипотезу"
+    target = job.get("tool") or job.get("check") or job.get("path") or job.get("query")
+    parts = [verb, intent.get("source_label") or intent.get("source") or "GigaCode"]
+    if target:
+        parts.append(target)
+    return " · ".join(brief(p) for p in parts)
+
+
+def active_tasks(c, now):
+    rows = c.db.execute(
+        "SELECT id,q,kind,intent,started,deadline FROM attempts "
+        "WHERE epoch=? AND result IS NULL ORDER BY started",
+        (c.get("epoch"),),
+    )
+    tasks = []
+    for r in rows:
+        intent = json.loads(r["intent"])
+        tasks.append(
+            {
+                "id": r["id"],
+                "question": r["q"],
+                "action": r["kind"],
+                "source": intent.get("source", "GigaCode"),
+                "detail": describe(r["kind"], intent),
+                "elapsed_seconds": max(0, int(now - r["started"])),
+                "deadline": r["deadline"],
+            }
+        )
+    return tasks
+
+
+def task_line(task):
+    q = task["question"]
+    prefix = "" if q == "*" else q + " · "
+    return f"{prefix}{task['detail']} · ожидание {task['elapsed_seconds']} с"
+
+
+async def heartbeat(c):
+    while True:
+        await asyncio.sleep(INTERVAL)
+        tasks = active_tasks(c, time.time())
+        if tasks:
+            for task in tasks:
+                c.output(task_line(task))
+        else:
+            stage = c.get("stage", {})
+            elapsed = max(0, int(time.time() - stage.get("since", time.time())))
+            c.output(f"{stage.get('label', 'Подготовка')} · ожидание {elapsed} с")
+
+
+def snapshot(c):
+    now = time.time()
+    owned = c.owned()
+    # Read a consistent view while parallel workers may be finishing.
+    c.db.execute("BEGIN")
+    try:
+        state = c.get("status", "запускается")
+        stage = c.get("stage", {})
+        latest = c.get("last_event")
+        tasks = active_tasks(c, now)
+        qs = c.questions()
+        attempts = c.db.execute(
+            "SELECT COUNT(*) FROM attempts WHERE epoch=?", (c.get("epoch"),)
+        ).fetchone()[0]
+        if state in RUNNING and not owned and not c.owned():
+            state = "прервано"
+        return {
+            "case": c.path.name,
+            "state": state,
+            "stage": stage.get("label"),
+            "stage_since": stage.get("since"),
+            "last_event": latest,
+            "questions": qs,
+            "questions_finished": sum(q["status"] != "открыт" for q in qs),
+            "active": tasks if state in RUNNING else [],
+            "attempts": attempts,
+            "progress_log": str(c.path / "progress.log"),
+            "report": str(c.path / "report.md")
+            if state == "готово" and (c.path / "report.md").is_file()
+            else None,
+        }
+    finally:
+        c.db.execute("COMMIT")
+
+
+def show(state, show_questions=True):
+    print(f"{state['case']} · {state['state']}", flush=True)
+    if state["stage"]:
+        print(f"Этап: {state['stage']}", flush=True)
+    qs = state["questions"]
+    if qs:
+        print(f"Обработано вопросов: {state['questions_finished']}/{len(qs)}", flush=True)
+        if show_questions:
+            for q in qs:
+                print(f"{q['id']} · {q['status']} · {brief(q['quote'])}", flush=True)
+    for task in state["active"]:
+        print(task_line(task), flush=True)
+    if state["last_event"]:
+        print("Последнее событие:", state["last_event"]["text"], flush=True)
+    if state["state"] == "прервано":
+        print(f"Для продолжения: investigate resume {state['case']}", flush=True)
+    if state["report"]:
+        print("Отчёт:", state["report"], flush=True)

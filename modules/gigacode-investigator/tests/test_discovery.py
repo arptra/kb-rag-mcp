@@ -89,6 +89,8 @@ class Discovery(unittest.TestCase):
             timeout=100,
         )
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("Вызываю инструмент MCP", run.stdout)
+        self.assertIn("bitbucket_find_repositories", run.stdout)
         case = next((folder / "cases").iterdir())
         with sqlite3.connect(case / "state.sqlite") as db:
             q = json.loads(db.execute("select data from questions").fetchone()[0])

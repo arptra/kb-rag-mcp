@@ -14,6 +14,7 @@ from pathlib import Path
 
 from . import prompts
 from .common import VERSION, digest, dump, read_json, write
+from .progress import brief, describe
 from .sources import response
 
 PROMPT_REV = digest([VERSION, prompts.COMMON, prompts.SPLIT, prompts.PLAN, prompts.REVIEW])[:16]
@@ -43,13 +44,26 @@ class Case:
         self.deadline = 0
 
     @contextlib.contextmanager
-    def lock(self):
-        with open(self.path / "coordinator.lock", "a+") as lock:
+    def lock(self, inherited=None):
+        path = self.path / "coordinator.lock"
+        with open(path, "a+") if inherited is None else os.fdopen(inherited, "a+") as lock:
+            if inherited is not None and not os.path.samestat(os.fstat(inherited), path.stat()):
+                raise ValueError("Блокировка не относится к этому делу")
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise ValueError("Для этого дела уже работает координатор") from None
-            yield
+            yield lock
+
+    def owned(self):
+        try:
+            with open(self.path / "coordinator.lock", "rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except FileNotFoundError:
+            pass
+        return False
 
     def get(self, k, default=None):
         row = self.db.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
@@ -80,8 +94,20 @@ class Case:
             return None
         return read_json(self.path / row["result"])
 
+    def output(self, msg):
+        line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+        with (self.path / "progress.log").open("a", encoding="utf-8") as log:
+            print(line, file=log)
+        print(line, flush=True)
+
     def event(self, q, msg):
-        print(f"[{q}] {msg}", flush=True)
+        text = ("" if q == "*" else f"{q} · ") + brief(msg, 400)
+        self.put("last_event", {"time": time.time(), "text": text})
+        self.output(text)
+
+    def stage(self, label):
+        self.put("stage", {"label": label, "since": time.time()})
+        self.event("*", label)
 
     def complete(self, row):
         file = self.path / "evidence" / (row["id"] + ".json")
@@ -140,7 +166,8 @@ class Case:
                 "INSERT INTO attempts VALUES (?,?,?,?,?,?,?,?,NULL)",
                 (aid, tag, self.get("epoch"), q, kind, dump(intent), now, now + timeout),
             )
-            self.event(q, f"{aid} {intent.get('source', 'GigaCode')} · {kind}")
+            detail = describe(kind, intent)
+            self.event(q, detail)
             job = dict(job, id=aid, timeout=timeout, receipt=str(receipt), intent=intent)
             # Hold guard before spawning and pass the same open-file description to the child.
             with open(receipt.with_suffix(".lock"), "a+") as guard:
@@ -180,13 +207,9 @@ class Case:
                     write(receipt, dump(dict(r, start=now, end=time.time(), id=aid)))
             row = self.db.execute("SELECT * FROM attempts WHERE id=?", (aid,)).fetchone()
             result = self.complete(row)
-            snippet = (
-                (result["out"] if kind not in {"split", "plan", "review"} else "")
-                if not result["code"]
-                else result["error"]
-            )
+            outcome = "Готово" if not result["code"] else f"Ошибка {result['code']}"
+            error = " · " + brief(result["error"]) if result["error"] else ""
             self.event(
-                q,
-                f"{aid} код {result['code']} ({result['end'] - result['start']:.2f} с) {snippet[:150].strip()}",
+                q, f"{outcome} · {detail} · {result['end'] - result['start']:.1f} с · {aid}{error}"
             )
             return result
