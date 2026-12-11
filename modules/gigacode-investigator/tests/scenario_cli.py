@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Deterministic model double. All observations are produced by real external tools."""
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+RULE_Q = "Куда направляется событие подписки?"
+INCIDENT_Q = "Почему E42 при попытке A7 пропустил подписку?"
+BUSINESS = "Подписка проверяется на время обработки."
+ROUTE = "route=subscription.handle"
+LINE = 'return "applied" if event["created"] >= active_from else "skipped"'
+
+
+def check(source, action, predictions, hypotheses, **options):
+    return dict(
+        source=source,
+        action=action,
+        predictions=predictions,
+        hypotheses=hypotheses,
+        artifact=options.pop("artifact", "значение в первичном источнике"),
+        **options,
+    )
+
+
+def answer(ctx, instructions):
+    if '"ok":true' in instructions:
+        return {"ok": True}
+    if "Выдели каждый" in instructions:
+        questions = []
+        for quote, goal in [(RULE_Q, "rule"), (INCIDENT_Q, "incident")]:
+            if quote in ctx["ticket"]:
+                questions.append(
+                    dict(
+                        quote=quote,
+                        expected=BUSINESS,
+                        rule_source="регламент",
+                        observed=quote,
+                        criterion="проверить маршрут"
+                        if goal == "rule"
+                        else "воспроизвести расхождение",
+                        goal=goal,
+                        operation="E42" if goal == "incident" else "",
+                        attempt="A7" if goal == "incident" else "",
+                    )
+                )
+        return {"questions": questions, "query": "подписка"}
+    if "candidate" in ctx:
+        return {
+            "accept": True,
+            "reason": "Проверены цитаты наблюдений, контроль и область применимости.",
+        }
+    return plan(ctx)
+
+
+def plan(ctx):
+    q = ctx["question"]
+    ev = ctx["evidence"]
+    rule = next((x for x in ctx["initial"] if BUSINESS in x["out"]), None)
+    missing = "Нужна запись попытки A7 операции E42 с deployed SHA и двумя временами события."
+    if q["goal"] == "rule":
+        route = next((x for x in ev if ROUTE in x["out"]), None)
+        if route:
+            return dict(
+                decision=dict(
+                    kind="rule",
+                    summary="Событие поступает в subscription.handle.",
+                    evidence=route["id"],
+                    quote=ROUTE,
+                    rule={"id": route["id"], "quote": ROUTE},
+                )
+            )
+        return dict(
+            checks=[
+                check(
+                    "graph",
+                    "search",
+                    [ROUTE, "route=mail.handle"],
+                    ["обработчик подписки", "почтовый обработчик"],
+                    query="route",
+                )
+            ]
+        )
+    audit = next((x for x in ev if x["source"] == "audit"), None)
+    if not audit:
+        return dict(
+            decision={
+                "kind": "incident",
+                "summary": "Виноват фильтр",
+                "evidence": "E-never",
+                "quote": "blocked",
+            },
+            hypotheses=["фильтр отклонил событие"],
+            checks=[
+                check(
+                    "audit",
+                    "lookup",
+                    ["filter=blocked", "filter=passed"],
+                    ["фильтр отклонил событие", "событие дошло до обработчика"],
+                    query="E42 A7",
+                )
+            ],
+            missing=missing,
+        )
+    test = next((x for x in ev if x["action"]["action"] == "test"), None)
+    source = next((x for x in ev if x["action"]["action"] == "read"), None)
+    opts = {
+        "normal": {"created": "10:02", "processed": "10:03"},
+        "boundary": {"created": "09:59", "processed": "10:01"},
+        "active_from": "10:00",
+    }
+    revision = audit["out"].partition(" sha=")[2].strip()
+    if not test or not source:
+        return dict(
+            checks=[
+                check(
+                    "service",
+                    "read",
+                    ['event["created"] >= active_from', 'event["processed"] >= active_from'],
+                    ["выбор created", "выбор processed"],
+                    revision=revision,
+                    path="subscription.py",
+                    line=1,
+                ),
+                check(
+                    "service",
+                    "test",
+                    ["boundary=skipped", "boundary=applied"],
+                    ["выбор created", "выбор processed"],
+                    check="fixture",
+                    revision=revision,
+                    input=opts,
+                    artifact="выход обработчика на обычном и пограничном входах",
+                ),
+            ],
+            missing=missing,
+        )
+    if test["code"] or not rule:
+        return dict(
+            checks=[
+                check(
+                    "service",
+                    "test",
+                    ["boundary=skipped", "boundary=applied"],
+                    ["выбор created", "выбор processed"],
+                    check="fixture",
+                    revision=revision,
+                    input=opts,
+                )
+            ],
+            missing=missing if rule else "Нужен утверждённый регламент выбора времени.",
+        )
+    pause = os.environ.get("SCENARIO_PAUSE")
+    if pause and not Path(pause).exists():
+        Path(pause).write_text("все инструментальные результаты получены")
+        time.sleep(1.0)
+    d = dict(
+        kind="component",
+        summary="Обработчик сравнивает время создания с началом подписки.",
+        evidence=test["id"],
+        quote="boundary=skipped",
+        rule={"id": rule["id"], "quote": BUSINESS},
+        code={"id": source["id"], "quote": LINE},
+        control="normal=applied",
+    )
+    if source["version"] in audit["out"]:
+        d.update(
+            kind="incident", history={"id": audit["id"], "quote": audit["out"].split(": ", 1)[1]}
+        )
+    return dict(decision=d, checks=[], missing=missing)
+
+
+if __name__ == "__main__":
+    if "--version" in sys.argv:
+        print("scenario-1")
+    elif "--help" in sys.argv:
+        print("--output-format text; stdin JSON")
+    else:
+        instructions, raw = sys.stdin.read().split("\nJSON вход:\n", 1)
+        time.sleep(0.12)
+        print(json.dumps(answer(json.loads(raw), instructions), ensure_ascii=False))

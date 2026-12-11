@@ -1,0 +1,74 @@
+"""Private subprocess entry point. Each worker writes exactly one receipt."""
+
+import json
+import signal
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from . import prompts
+from .common import clean, dump, proc, write
+from .sources import execute, response
+
+
+def model(cli, role, payload, timeout):
+    instructions = {
+        "split": prompts.SPLIT,
+        "plan": prompts.PLAN,
+        "review": prompts.REVIEW,
+        "smoke": prompts.SMOKE,
+    }
+    prompt = (
+        prompts.COMMON
+        + "\n"
+        + instructions[role]
+        + "\nJSON вход:\n"
+        + dump(payload).replace("@", "\\u0040")
+    )
+    with tempfile.TemporaryDirectory(prefix="investigate-cli-") as cwd:
+        code, out, err = proc([cli["command"], *cli["args"]], cwd, prompt + "\n", timeout)
+    if code:
+        return response(code=code, err=err or f"CLI завершился с кодом {code}")
+    text = out.strip()
+    if text.startswith("```") and text.endswith("```"):
+        text = text.partition("\n")[2][:-3].strip()
+    try:
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise ValueError
+    except ValueError:
+        return response(code=65, err="CLI не вернул ожидаемый JSON. " + clean((err or text)[:260]))
+    return response(dump(data), command=[cli["command"], *cli["args"]])
+
+
+def main():
+    job = json.load(sys.stdin)
+    started = time.time()
+
+    def interrupt(*_):
+        raise TimeoutError("Исполнитель прерван или исчерпал бюджет времени")
+
+    signal.signal(signal.SIGTERM, interrupt)
+    signal.signal(signal.SIGALRM, interrupt)
+    signal.setitimer(signal.ITIMER_REAL, max(0.001, job["timeout"]))
+    try:
+        if job["type"] == "model":
+            r = model(job["cli"], job["role"], job["payload"], job["timeout"])
+            r["version"] = job["version"]
+        else:
+            r = execute(
+                job["source"],
+                Path(job["root"]) if job["root"] else None,
+                job["action"],
+                job["version"],
+                job["timeout"],
+            )
+    except TimeoutError as exc:
+        r = response(code=124, err=str(exc))
+    except Exception as exc:
+        r = response(code=1, err=f"{type(exc).__name__}: {exc}")
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    r.update(id=job["id"], start=started, end=time.time(), intent=job["intent"])
+    write(Path(job["receipt"]), dump(r))

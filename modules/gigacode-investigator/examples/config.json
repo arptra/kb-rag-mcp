@@ -1,0 +1,18 @@
+{
+  "cli": {
+    "command": "gigacode",
+    "args": ["--output-format", "text", "--max-tool-calls", "0", "--max-session-turns", "1"]
+  },
+  "workers": 3,
+  "rounds": 6,
+  "timeout": 90,
+  "case_seconds": 1200,
+  "checks_per_question": 12,
+  "sources": {
+    "specs": {"kind": "files", "path": "../knowledge", "description": "Утверждённые бизнес-правила"},
+    "services": {"kind": "graph_http", "url": "http://127.0.0.1:8077", "description": "Локальный HTTP-сервис gigacode_graph"},
+    "rag": {"kind": "kb_http", "url": "https://rag.example.invalid:8000", "token_env": "KB_READER_TOKEN"},
+    "credit-core": {"kind": "git", "url": "/path/to/cloned-credit-core", "checks": {"test": ["./gradlew", "test"]}},
+    "stand-audit": {"kind": "history_files", "path": "/path/to/redacted-test-audit", "role": "history"}
+  }
+}
