@@ -14,7 +14,7 @@ import zipapp
 import zipfile
 from pathlib import Path
 
-from install import MARKER, build, command_text
+from install import MARKER, apply_files, build, command_files, stage_commands
 
 
 def command_file(directory):
@@ -125,17 +125,12 @@ def check_idle():
                 ) from None
 
 
-def replace(source, target):
-    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
-        staged = Path(tmp) / target.name
-        shutil.copy2(source, staged)
-        os.replace(staged, target)
-
-
-def verify(binary, expected, command, template):
-    if not same_app(binary, expected) or (command and command.read_bytes() != template):
+def verify(binary, expected, commands):
+    if not same_app(binary, expected) or any(
+        path.read_bytes() != data for path, data in commands.items()
+    ):
         raise ValueError("Файлы после обновления отличаются от сборки")
-    for action in ("run", "office", "memory", "status", "doctor", "resume", "amend"):
+    for action in ("run", "office", "memory", "status", "doctor", "resume", "amend", "slash"):
         subprocess.run(
             [str(binary), action, "--help"], stdout=subprocess.DEVNULL, check=True, timeout=15
         )
@@ -143,6 +138,7 @@ def verify(binary, expected, command, template):
 
 def update(args):
     binary, command = locate(args)
+    commands = command_files(command.parent if command else None, binary)
     with tempfile.TemporaryDirectory() as tmp:
         app = Path(tmp) / "investigate"
         build(app)
@@ -153,13 +149,13 @@ def update(args):
         if not same_app(binary, expected):
             changes[binary] = app
             print("Требуется обновить программу, интерпретатор или права запуска.")
-        template = command_text(binary).encode("utf-8")
-        if command and command.read_bytes() != template:
-            new_command = Path(tmp) / "investigate.md"
-            new_command.write_bytes(template)
-            new_command.chmod(0o600)
-            changes[command] = new_command
-            print("Требуется обновить команду /investigate.")
+        for path, staged in stage_commands(Path(tmp), commands).items():
+            changes[path] = staged
+            print(
+                f"Требуется обновить команду /{path.stem}."
+                if path.exists()
+                else f"Будет добавлена команда /{path.stem}."
+            )
         if args.check:
             print("Есть отличия." if changes else "Установка совпадает с этой папкой.")
             return int(bool(changes))
@@ -167,21 +163,17 @@ def update(args):
             check_idle()
             backup = Path(tempfile.mkdtemp(prefix="investigate-backup-", dir=binary.parent))
             print("Резервная копия:", backup)
-            for target in (binary, command):
-                if target:
-                    shutil.copy2(target, backup / target.name)
-        applied = []
-        try:
-            for target, source in changes.items():
-                replace(source, target)
-                applied.append(target)
-            verify(binary, expected, command, template)
-        except (Exception, KeyboardInterrupt):
-            for target in reversed(applied):
-                replace(backup / target.name, target)
-            raise
+            apply_files(
+                changes,
+                backup,
+                lambda: verify(binary, expected, commands),
+                originals=[binary, *commands],
+            )
+        else:
+            verify(binary, expected, commands)
     print("Обновлено и проверено." if changes else "Уже актуально. Проверка пройдена.")
     if command:
+        print("Команды:", " ".join("/" + f.stem for f in commands))
         print("Откройте новую сессию GigaCode в каталоге харнеса.")
     path = shutil.which("investigate")
     if not path or not binary.samefile(path):

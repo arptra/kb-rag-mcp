@@ -208,20 +208,25 @@ def demo(bridge, tick):
     }
 
 
-def launch_web():
-    print(
-        "Pixel Agents · включи Settings → Watch All Sessions для внешних сессий GigaCode.",
-        flush=True,
-    )
+def web_command():
     exe = shutil.which("pixel-agents")
     if exe:
-        os.execv(exe, [exe, "--no-terminal"])
+        return [exe, "--no-terminal"]
     npx = shutil.which("npx")
     if not npx:
         raise ValueError(
             "Для веб-офиса нужен Node.js 20+ с npx. Для терминала запусти investigate office"
         )
-    os.execv(npx, [npx, "--yes", "pixel-agents@1.6.0", "--no-terminal"])
+    return [npx, "--yes", "pixel-agents@1.6.0", "--no-terminal"]
+
+
+def launch_web():
+    print(
+        "Pixel Agents · включи Settings → Watch All Sessions для внешних сессий GigaCode.",
+        flush=True,
+    )
+    command = web_command()
+    os.execv(command[0], command)
 
 
 def display_office(home, args, latest):

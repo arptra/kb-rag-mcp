@@ -144,6 +144,10 @@ class Update(unittest.TestCase):
         self.assertEqual(self.command.read_bytes(), self.before[1])
 
     def test_failed_post_update_check_rolls_back_both_files(self):
+        # Older installs only had /investigate. Rollback must remove newly added commands.
+        for path in self.commands.glob("*.md"):
+            if path != self.command:
+                path.unlink()
         args = argparse.Namespace(
             commands_dir=self.commands, bin_dir=None, cli_only=False, check=False, smoke=False
         )
@@ -153,4 +157,5 @@ class Update(unittest.TestCase):
         ):
             with self.assertRaises(subprocess.CalledProcessError):
                 update.update(args)
+        self.assertEqual(list(self.commands.glob("*.md")), [self.command])
         self.assertEqual(self.files(), self.before)

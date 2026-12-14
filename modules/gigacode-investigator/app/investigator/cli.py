@@ -53,6 +53,20 @@ def parser():
         default=None,
         help="учитывать и сохранять опыт других дел",
     )
+    slash = sub.add_parser("slash", help="вызов из команд GigaCode")
+    slash.add_argument("--source", type=Path)
+    slash.add_argument("--commands-dir", type=Path)
+    slash.add_argument(
+        "name",
+        choices=(
+            "office",
+            "office-demo",
+            "investigate-status",
+            "investigate-memory",
+            "investigate-update",
+        ),
+    )
+    slash.add_argument("arguments", nargs="*")
     office = sub.add_parser("office", help="живой пиксельный офис в терминале")
     office.add_argument("case_id", nargs="?", help="по умолчанию последнее начатое дело")
     mode = office.add_mutually_exclusive_group()
@@ -290,6 +304,10 @@ def main():
     os.umask(0o077)
     home = a.home.expanduser().resolve()
     try:
+        if a.cmd == "slash":
+            from .slash import dispatch
+
+            return dispatch(home, a)
         env_key = os.environ.pop("INVESTIGATE_SSH_KEY", None)
         if a.cmd == "office":
             from .office import display_office
