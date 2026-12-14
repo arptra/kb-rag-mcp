@@ -13,6 +13,21 @@ MARKER = "gigacode-investigator"
 ROOT = Path(__file__).resolve().parent
 
 
+def command_text(dest):
+    template = (ROOT / "investigate.md").read_text(encoding="utf-8")
+    return template.replace("INVESTIGATE_BINARY", shlex.quote(str(dest)))
+
+
+def build(file):
+    zipapp.create_archive(
+        ROOT / "app",
+        file,
+        interpreter=sys.executable,
+        filter=lambda p: "__pycache__" not in p.parts and p.suffix != ".pyc",
+    )
+    file.chmod(0o755)
+
+
 def install():
     p = argparse.ArgumentParser(
         description="Установить команду investigate для текущего пользователя"
@@ -51,21 +66,11 @@ def install():
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
         file = Path(temp) / "investigate"
-        zipapp.create_archive(
-            ROOT / "app",
-            file,
-            interpreter=sys.executable,
-            filter=lambda p: "__pycache__" not in p.parts and p.suffix != ".pyc",
-        )
-        file.chmod(0o755)
+        build(file)
         os.replace(file, dest)
     if args.commands_dir:
         command.parent.mkdir(parents=True, exist_ok=True)
-        text = (
-            (ROOT / "investigate.md")
-            .read_text()
-            .replace("INVESTIGATE_BINARY", shlex.quote(str(dest)))
-        )
+        text = command_text(dest)
         with tempfile.NamedTemporaryFile(dir=command.parent, mode="w", delete=False) as out:
             out.write(text)
         os.replace(out.name, command)
