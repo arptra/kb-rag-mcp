@@ -11,6 +11,7 @@ TOOLS = {
     "docs": {"search_rules": "query"},
     "scm-tools": {"bitbucket_find_repositories": "keyword", "delete_repository": "slug"},
     "ops": {"lookup_audit": "order"},
+    "mcp-db": {"execute_sql": "sql", "list_tables": "schema"},
 }
 
 
@@ -33,6 +34,14 @@ def dispatch(name, args):
                 "metadata": {"repository": data["slug"]},
             }
         }
+    if name == "list_tables":
+        return {"tables": ["subscription_events"]}
+    if (
+        name == "execute_sql"
+        and args["sql"]
+        == "SELECT status FROM subscription_events WHERE order_id = 'ORD-1943' LIMIT 2"
+    ):
+        return {"status": "skipped"}
     if name == "search_rules":
         return {"rule": "Подписка проверяется на время обработки."}
     if name == "bitbucket_find_repositories" and args == {"keyword": data["slug"]}:
@@ -45,7 +54,13 @@ def dispatch(name, args):
                             {
                                 "name": "http",
                                 "href": "https://bitbucket.example.invalid/scm/pay/" + s + ".git",
-                            }
+                            },
+                            {
+                                "name": "ssh",
+                                "href": "ssh://git@bitbucket.example.invalid:8123/pay/"
+                                + s
+                                + ".git",
+                            },
                         ]
                     },
                 }

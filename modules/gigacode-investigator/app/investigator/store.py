@@ -15,9 +15,11 @@ from pathlib import Path
 from . import prompts
 from .common import VERSION, digest, dump, read_json, write
 from .progress import brief, describe
+from .roles import INSTRUCTIONS
 from .sources import response
 
-PROMPT_REV = digest([VERSION, prompts.COMMON, prompts.SPLIT, prompts.PLAN, prompts.REVIEW])[:16]
+LEGACY_REV = digest([VERSION, prompts.COMMON, prompts.SPLIT, prompts.PLAN, prompts.REVIEW])[:16]
+PROMPT_REV = digest([VERSION, prompts.COMMON, INSTRUCTIONS])[:16]
 MODULE = str(Path(__file__).parent.parent)
 WORKER = "import sys;sys.path.insert(0,sys.argv[1]);from investigator.worker import main;main()"
 
@@ -42,6 +44,7 @@ class Case:
             """)
         self.slots = asyncio.Semaphore(workers)
         self.deadline = 0
+        self.ssh_key = None
 
     @contextlib.contextmanager
     def lock(self, inherited=None):

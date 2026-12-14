@@ -47,11 +47,20 @@ def answer(ctx, instructions):
                     )
                 )
         return {"questions": questions, "query": "подписка"}
+    if "symptom" in ctx:
+        return {"concepts": ["подписка", "пропуск"]}
+    if "results" in ctx:
+        return {"sections": [{"question": "Q2", "text": "UNSUPPORTED WRITER CLAIM"}]}
+    if "specialist" in ctx:
+        return {"checks": []}
     if "candidate" in ctx:
         return {
             "accept": True,
             "reason": "Проверены цитаты наблюдений, контроль и область применимости.",
         }
+    if os.environ.get("EXPECT_RECALL"):
+        assert ctx["experience"] and ctx["experience"][0]["confirmed"] == 1
+        assert "E42" not in json.dumps(ctx["experience"])
     return plan(ctx)
 
 

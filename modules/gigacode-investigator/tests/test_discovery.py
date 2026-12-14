@@ -20,7 +20,15 @@ class Discovery(unittest.TestCase):
             folder = Path(work).resolve()
             self.exercise(folder)
 
-    def exercise(self, folder):
+    def test_background_key_handoff_and_resume(self):
+        with tempfile.TemporaryDirectory() as work:
+            self.exercise(Path(work).resolve(), pause=True)
+
+    def test_interactive_retry_with_a_different_key(self):
+        with tempfile.TemporaryDirectory() as work:
+            self.exercise(Path(work).resolve(), retry=True)
+
+    def exercise(self, folder, pause=False, retry=False):
         slug = "events-ledger-v2"
         order = "ORD-1943"
         repo = folder / "origin"
@@ -53,7 +61,7 @@ class Discovery(unittest.TestCase):
                 "command": sys.executable,
                 "args": [str(ROOT / "tests/discovery_mcp.py"), role, str(folder)],
             }
-            for role in ["lineage", "scm-tools", "docs", "ops"]
+            for role in ["lineage", "scm-tools", "docs", "ops", "mcp-db"]
         }
         (profile / "settings.json").write_text(json.dumps({"mcpServers": servers}))
         cli = folder / "gigacode"
@@ -67,12 +75,27 @@ class Discovery(unittest.TestCase):
             GIGACODE_HOME=str(folder / "user/.gigacode"),
             INVESTIGATE_HOME=str(folder / "cases"),
             INVESTIGATE_CONFIG=str(folder / "no-investigator-config"),
-            GIT_CONFIG_COUNT="1",
-            GIT_CONFIG_KEY_0="url." + repo.as_uri() + ".insteadOf",
-            GIT_CONFIG_VALUE_0="https://bitbucket.example.invalid/scm/pay/" + slug + ".git",
+            GIT_CONFIG_COUNT="0",
+            GIT_SSH_VARIANT="ssh",
         )
         for key in ["INVESTIGATE_MCP_SETTINGS", "INVESTIGATE_CLI", "KB_GIGACODE_COMMAND"]:
             env.pop(key, None)
+        env.pop("INVESTIGATE_SSH_KEY", None)
+        key_path = folder / "scoped key ' with spaces"
+        key_path.write_text("opaque key fixture")
+        ssh = folder / "ssh"
+        ssh.write_text(
+            "#!" + sys.executable + "\nimport os,sys,json,pathlib\n"
+            "root = pathlib.Path(__file__).parent\n"
+            "assert 'git@bitbucket.example.invalid' in sys.argv and '8123' in sys.argv\n"
+            "assert 'events-ledger-v2.git' in sys.argv[-1]\n"
+            "assert 'IdentitiesOnly=yes' in sys.argv and 'BatchMode=yes' in sys.argv\n"
+            "key_path = pathlib.Path(sys.argv[sys.argv.index('-i')+1])\n"
+            "if key_path.read_text() == 'bad': sys.exit('Permission denied (publickey) ' + str(key_path))\n"
+            "assert key_path.read_text() == 'opaque key fixture'\n"
+            "os.execlp('git','git','upload-pack',str(root / 'origin'))\n"
+        )
+        ssh.chmod(0o755)
         subprocess.run(
             [sys.executable, str(ROOT / "install.py"), "--bin-dir", str(folder / "bin")],
             check=True,
@@ -80,25 +103,90 @@ class Discovery(unittest.TestCase):
             env=env,
         )
         binary = folder / "bin/investigate"
-        run = subprocess.run(
-            [str(binary), "run", "--complaint", "По заказу " + order + " пропущена подписка."],
-            cwd=folder,
-            env=env,
-            text=True,
-            capture_output=True,
-            timeout=100,
-        )
+
+        def invoke(*args):
+            return subprocess.run(
+                [str(binary), *args],
+                cwd=folder,
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=100,
+                stdin=subprocess.DEVNULL,
+            )
+
+        flags = ["--background"] if pause else ["--ssh-key", str(key_path)]
+        complaint = "По заказу " + order + " пропущена подписка."
+        if retry:
+            wrong_key = folder / "wrong-private-key"
+            wrong_key.write_text("bad")
+            master, tty = os.openpty()
+            try:
+                os.write(master, (str(key_path) + "\n").encode())
+                run = subprocess.run(
+                    [str(binary), "run", "--complaint", complaint, "--ssh-key", str(wrong_key)],
+                    cwd=folder,
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    timeout=100,
+                    stdin=tty,
+                )
+            finally:
+                os.close(tty)
+                os.close(master)
+            self.assertIn("Путь к приватному SSH-ключу", run.stdout)
+            self.assertNotIn(wrong_key.name, run.stdout)
+        else:
+            run = invoke("run", "--complaint", complaint, *flags)
+        if pause:
+            state = invoke("status", "--watch")
+            self.assertIn("нужен SSH-ключ", state.stdout)
+            self.assertIn("--ssh-key", state.stdout)
+            paused = json.loads(invoke("status", "--json").stdout)
+            self.assertIsNone(paused["report"])
+            self.assertTrue(paused["ssh_request"])
+            resumed = invoke("resume", paused["case"], "--background", "--ssh-key", str(key_path))
+            self.assertEqual(resumed.returncode, 0, resumed.stderr)
+            run = invoke("status", "--watch")
+            self.assertIn("Отчёт:", run.stdout)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn("Вызываю инструмент MCP", run.stdout)
-        self.assertIn("bitbucket_find_repositories", run.stdout)
         case = next((folder / "cases").iterdir())
+        log = (case / "progress.log").read_text()
+        self.assertIn("Вызываю инструмент MCP", log)
+        self.assertIn("bitbucket_find_repositories", log)
+        for f in [
+            case / "state.sqlite",
+            case / "report.md",
+            case / "progress.log",
+            *case.glob("evidence/*.json"),
+        ]:
+            self.assertNotIn(key_path.name.encode(), f.read_bytes())
+            self.assertNotIn(b"opaque key fixture", f.read_bytes())
         with sqlite3.connect(case / "state.sqlite") as db:
             q = json.loads(db.execute("select data from questions").fetchone()[0])
             self.assertEqual(q["status"], "установлен", str(q) + run.stdout)
             self.assertEqual((q["operation"], q["attempt"]), ("E42", "A7"))
+            roles = {row[0] for row in db.execute("select distinct kind from attempts")}
+            self.assertTrue(
+                {
+                    "memory",
+                    "graph",
+                    "data",
+                    "knowledge",
+                    "logs",
+                    "speculator",
+                    "devil",
+                    "code",
+                    "test_engineer",
+                    "writer",
+                }
+                <= roles,
+                roles,
+            )
             clones = list(db.execute("select result from attempts where kind='clone'"))
-        self.assertEqual(len(clones), 1)
-        clone = json.loads((case / clones[0][0]).read_text())
+        self.assertEqual(len(clones), 2 if retry else 1)
+        clone = json.loads((case / clones[-1][0]).read_text())
         self.assertEqual(clone["version"], sha)
         self.assertIn(slug + ".git", " ".join(clone["command"]))
         calls = [
@@ -109,6 +197,9 @@ class Discovery(unittest.TestCase):
             calls.index("code_graph_service"), calls.index("bitbucket_find_repositories")
         )
         self.assertIn("lookup_audit", calls)
+        self.assertEqual(calls.count("code_graph_service"), 1)
+        self.assertEqual(calls.count("execute_sql"), 1)
+        self.assertLess(calls.index("list_tables"), calls.index("execute_sql"))
         self.assertIn("boundary=skipped", (case / "report.md").read_text())
 
     def test_repository_urls_and_mcp_scopes(self):

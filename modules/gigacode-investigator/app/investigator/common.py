@@ -184,6 +184,16 @@ def config(path=None, repo=None):
             raise ValueError(f"{name}: требуется argv адаптера чтения")
         if s.get("role", "") == "history" and s["kind"] not in {"lookup", "history_files", "mcp"}:
             raise ValueError("Исторический источник должен читать записи операции")
+    if cfg.get("test_image") is not None and (
+        not isinstance(cfg["test_image"], str)
+        or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._/:@-]*", cfg["test_image"])
+    ):
+        raise ValueError("Нужно имя локального test_image для найденных репозиториев")
+    if "ssh_base" in cfg and not isinstance(cfg["ssh_base"], str):
+        raise ValueError("ssh_base должен быть адресом SSH Bitbucket")
+    for k in ("speculation", "memory"):
+        if not isinstance(cfg.setdefault(k, True), bool):
+            raise ValueError(f"{k}: требуется true или false")
     for k, default, maximum in (
         ("rounds", 12, 40),
         ("workers", 3, 32),

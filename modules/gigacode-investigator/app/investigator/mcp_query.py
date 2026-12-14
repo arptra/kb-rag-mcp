@@ -7,6 +7,7 @@ import sys
 from contextlib import AsyncExitStack
 from pathlib import Path
 
+from .database import SQL_FIELDS, SQL_TOOLS, check_query, database_tool
 from .discovery import pinned_file, repositories, visible_tool
 from .mcp_wire import exchange
 
@@ -77,10 +78,17 @@ def run(job):
             name = item["name"]
             # Explicit legacy bindings already grant access to specific tools without annotations.
             explicit = name in {source.get("tool"), source.get("read_tool")}
+            schema = item.get("inputSchema", {})
+            db = database_tool(source["server"], name, schema)
+            explicit_sql = (
+                db
+                and name.lower() in SQL_TOOLS
+                and any(k.lower() in SQL_FIELDS for k in schema.get("required", []))
+            )
             if not visible_tool(item, cfg):
                 ann = item.get("annotations") or {}
                 if (
-                    not explicit
+                    not (explicit or explicit_sql)
                     or ann.get("destructiveHint")
                     or ann.get("readOnlyHint") is False
                     or name in cfg.get("excludeTools", [])
@@ -89,7 +97,8 @@ def run(job):
                     continue
             available[name] = {
                 "description": item.get("description", "")[:360],
-                "schema": item.get("inputSchema", {}),
+                "schema": schema,
+                "database": db,
             }
         if action["action"] == "discover":
             return None
@@ -102,6 +111,7 @@ def run(job):
         required = available[name]["schema"].get("required", [])
         if not isinstance(args, dict) or any(k not in args for k in required):
             raise ValueError("Аргументы расходятся со схемой " + name)
+        check_query(source["server"], name, available[name]["schema"], args)
         return {"name": name, "arguments": args}
 
     try:

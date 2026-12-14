@@ -11,6 +11,8 @@ import time
 import uuid
 from pathlib import Path
 
+from . import memory
+from .access import WAITING, key_path, ssh_url
 from .common import CASE_HOME, ID, clean, cli_info, config, dump, write
 from .engine import Coordinator
 from .progress import INTERVAL, RUNNING, heartbeat, show, snapshot
@@ -38,6 +40,21 @@ def parser():
     r.add_argument("--repo", type=Path, help="добавить локальный Git-репозиторий")
     r.add_argument("--max-workers", type=int)
     r.add_argument("--background", action="store_true", help="вернуть ID сразу и вести дело в фоне")
+    r.add_argument(
+        "--speculation",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="параллельно проверять альтернативные гипотезы",
+    )
+    r.add_argument(
+        "--memory",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="учитывать и сохранять опыт других дел",
+    )
+    m = sub.add_parser("memory", help="рейтинг стратегий по завершённым делам")
+    m.add_argument("--rebuild", action="store_true", help="восстановить индекс из журнала дел")
+    m.add_argument("--json", action="store_true")
     for cmd in ("status", "resume", "amend"):
         a = sub.add_parser(cmd)
         if cmd == "status":
@@ -61,6 +78,8 @@ def parser():
             a.add_argument(
                 "--ticket", type=Path, required=True, help="полная исправленная версия тикета"
             )
+    for command in (d, r, sub.choices["resume"], sub.choices["amend"]):
+        command.add_argument("--ssh-key", metavar="PATH", help="путь к SSH-ключу Bitbucket")
     return p
 
 
@@ -101,9 +120,43 @@ def advance(c):
     c.put("status", "работает")
     c.deadline = c.get("deadline")
     try:
-        asyncio.run(work(c))
+        while True:
+            paused = c.get("paused_at")
+            if paused:
+                c.deadline += max(0, time.time() - paused)
+                c.put("deadline", c.deadline)
+                c.put("paused_at", None)
+                if c.ssh_key:
+                    c.put("key_attempt", c.get("key_attempt", 0) + 1)
+            c.put("ssh_request", None)
+            c.slots = asyncio.Semaphore(c.get("config")["workers"])
+            asyncio.run(work(c))
+            requested = c.get("ssh_request")
+            if not requested:
+                break
+            c.put("paused_at", time.time())
+            c.stage(f"Для клонирования {requested} нужен путь к SSH-ключу Bitbucket")
+            c.event("*", f"Продолжить: investigate resume {c.path.name} --ssh-key /path/to/key")
+            c.put("status", WAITING)
+            if not sys.stdin.isatty():
+                return
+            try:
+                while True:
+                    raw = input("Путь к приватному SSH-ключу (Enter — продолжить позже): ").strip()
+                    if not raw:
+                        return
+                    try:
+                        c.ssh_key = key_path(raw)
+                        break
+                    except ValueError as exc:
+                        print(exc, flush=True)
+            except EOFError:
+                return
+            c.put("status", "работает")
         c.stage("Собираю итоговый отчёт")
         render(c)
+        if c.get("config").get("memory", True):
+            memory.archive(c)
         c.event("*", f"Отчёт: {c.path / 'report.md'}")
         c.put("status", "готово")
     except KeyboardInterrupt:
@@ -176,6 +229,7 @@ def launch_background(c, lock):
                     "--coordinator-fd",
                     str(lock.fileno()),
                 ],
+                env=dict(os.environ, INVESTIGATE_SSH_KEY=c.ssh_key or ""),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=log,
@@ -189,10 +243,15 @@ def launch_background(c, lock):
     print(f"Ход расследования: investigate status {c.path.name} --watch", flush=True)
 
 
-def doctor(cfg, smoke):
+def doctor(cfg, smoke, key):
     info = cli_info(cfg)
     print("CLI:", dump(info))
     for name, s in cfg["sources"].items():
+        if s["kind"] == "git" and (address := ssh_url(s["url"], cfg.get("ssh_base"))):
+            if not key:
+                print(f"{name}: для проверки SSH передайте --ssh-key PATH")
+                continue
+            s = dict(s, url=address, ssh_key=key)
         ok, why = probe(s)
         print(f"{name}: {'OK' if ok else 'недоступен'} · {why}")
     for name, why in cfg.get("unmapped", {}).items():
@@ -214,14 +273,36 @@ def main():
     os.umask(0o077)
     home = a.home.expanduser().resolve()
     try:
-        if a.cmd in {"run", "doctor"}:
+        env_key = os.environ.pop("INVESTIGATE_SSH_KEY", None)
+        key = key_path(a.ssh_key or env_key) if hasattr(a, "ssh_key") else None
+        if a.cmd in {"run", "doctor", "memory"}:
             if a.config and not a.config.is_file():
                 raise ValueError("Указанный файл конфигурации не найден")
             if a.cmd == "run":
                 print("Читаю настройки источников расследования…", flush=True)
             cfg = config(a.config, getattr(a, "repo", None))
             if a.cmd == "doctor":
-                return doctor(cfg, a.smoke)
+                return doctor(cfg, a.smoke, key)
+            if a.cmd == "memory":
+                if a.rebuild:
+                    memory.rebuild(home, cfg)
+                rows = memory.rank(memory.load_experience(home, cfg))
+                if a.json:
+                    print(json.dumps(rows, ensure_ascii=False))
+                elif not rows:
+                    print("Для этого профиля пока нет сохранённых стратегий.")
+                else:
+                    for row in rows:
+                        print(
+                            f"{row['goal']} · подтверждено {row['confirmed']}/{row['cases']} · "
+                            f"{row['mean_tool_seconds']} с · {', '.join(row['steps'])}"
+                        )
+                        if row["failed_steps"]:
+                            print("Сбои или пустая выдача · " + ", ".join(row["failed_steps"]))
+                return 0
+            for option in ("memory", "speculation"):
+                if getattr(a, option) is not None:
+                    cfg[option] = getattr(a, option)
             if not cfg["sources"]:
                 raise ValueError(
                     "Не обнаружены источники расследования. Запустите investigate doctor из папки харнеса или укажите его действующий профиль в INVESTIGATE_MCP_SETTINGS."
@@ -241,6 +322,7 @@ def main():
             )
             path = home / (slug + "-" + uuid.uuid4().hex[:12])
             c = Case(path, cfg["workers"], create=True)
+            c.ssh_key = key
             with c.lock() as lock:
                 c.put("config", cfg)
                 c.put("epoch", 1)
@@ -263,10 +345,10 @@ def main():
             if not ID.fullmatch(a.case_id):
                 raise ValueError("Неверный ID дела")
             c = Case(home / a.case_id)
+            c.ssh_key = key
             if a.cmd == "status":
                 display(c, a)
                 return 0
-            c.slots = asyncio.Semaphore(c.get("config")["workers"])
             with c.lock(getattr(a, "coordinator_fd", None)) as lock:
                 if a.cmd == "amend":
                     revised = ticket_text(a.ticket)
@@ -275,6 +357,7 @@ def main():
                         asyncio.run(c.recover())
                         epoch = c.get("epoch")
                         write(c.path / f"ticket-v{epoch}.md", old)
+                        (c.path / "experience.json").unlink(missing_ok=True)
                         if (c.path / "report.md").exists():
                             write(
                                 c.path / f"report-v{epoch}.md", (c.path / "report.md").read_text()
@@ -284,6 +367,9 @@ def main():
                             c.db.execute("DELETE FROM questions")
                             c.put("epoch", epoch + 1)
                             c.put("split_done", False)
+                            c.put("instructions", PROMPT_REV)
+                            c.put("summary_order", [])
+                            c.put("paused_at", None)
                             c.put("status", "исправлен")
                             c.put("deadline", time.time() + c.get("config")["case_seconds"])
                             c.put("created", time.time())

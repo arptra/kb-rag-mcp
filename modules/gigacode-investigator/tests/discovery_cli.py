@@ -7,6 +7,10 @@ import sys
 
 
 def plan(ctx):
+    if "results" in ctx:
+        return {"sections": [{"question": "Q1", "text": ctx["results"]["Q1"]["summary"]}]}
+    if "symptom" in ctx:
+        return {"concepts": ["подписка", "пропуск"]}
     if "candidate" in ctx:
         return {"accept": True, "reason": "Проверены тест, регламент и попытка исходного заказа."}
     if "ticket" in ctx:
@@ -45,6 +49,33 @@ def plan(ctx):
         if v["code"] == 0
     }
     order = re.search(r"ORD-\d+", ctx["question"]["quote"])[0]
+    role = ctx.get("specialist")
+    if role == "knowledge":
+        return {"pin": [seen["search_rules"]["id"]]}
+    if role == "graph":
+        service = json.loads(seen["code_graph_search"]["out"])["results"][0]["service_id"]
+        return {"checks": [call("code_graph_service", {"service": service})]}
+    if role == "logs":
+        return {"checks": [call("lookup_audit", {"order": order})]}
+    if role == "data":
+        assert "delete_repository" not in tools and "lookup_audit" not in tools
+        if "list_tables" not in seen:
+            return {"checks": [call("list_tables", {"schema": "public"})]}
+        assert "subscription_events" in seen["list_tables"]["out"]
+        return {
+            "checks": [
+                call(
+                    "execute_sql",
+                    {
+                        "sql": f"SELECT status FROM subscription_events WHERE order_id = '{order}' LIMIT 2"
+                    },
+                )
+            ]
+        }
+    if role == "speculator":
+        return {"hypotheses": ["альтернатива: задержка доставки"], "checks": []}
+    if role == "test_engineer":
+        return {"checks": []}
     if "code_graph_service" not in seen:
         service = json.loads(seen["code_graph_search"]["out"])["results"][0]["service_id"]
         return {

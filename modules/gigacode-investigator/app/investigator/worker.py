@@ -9,16 +9,21 @@ from pathlib import Path
 
 from . import prompts
 from .common import clean, dump, proc, write
+from .roles import INSTRUCTIONS
 from .sources import execute, response
 
 
-def model(cli, role, payload, timeout):
-    instructions = {
-        "split": prompts.SPLIT,
-        "plan": prompts.PLAN,
-        "review": prompts.REVIEW,
-        "smoke": prompts.SMOKE,
-    }
+def model(cli, role, payload, timeout, legacy=False):
+    instructions = (
+        {
+            "split": prompts.SPLIT,
+            "plan": prompts.PLAN,
+            "review": prompts.REVIEW,
+            "smoke": prompts.SMOKE,
+        }
+        if legacy
+        else INSTRUCTIONS
+    )
     prompt = (
         prompts.COMMON
         + "\n"
@@ -54,7 +59,9 @@ def main():
     signal.setitimer(signal.ITIMER_REAL, max(0.001, job["timeout"]))
     try:
         if job["type"] == "model":
-            r = model(job["cli"], job["role"], job["payload"], job["timeout"])
+            r = model(
+                job["cli"], job["role"], job["payload"], job["timeout"], job.get("legacy", False)
+            )
             r["version"] = job["version"]
         else:
             r = execute(

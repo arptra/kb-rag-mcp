@@ -2,6 +2,7 @@ import json
 import shlex
 
 from .common import dump, write
+from .roles import MODEL_ROLES
 
 
 def render(c):
@@ -13,6 +14,21 @@ def render(c):
         "",
     ]
     rows = c.rows()
+    questions = {q["id"]: q for q in c.questions()}
+    if c.get("summary_order"):
+        lines += ["## Краткий итог", ""]
+        for qid in c.get("summary_order"):
+            q = questions[qid]
+            d = q["decision"] or q["local"]
+            if d:
+                lines.append(
+                    f"- {qid} · {q['status']} · {d['summary']} [{d['evidence']}](evidence/{d['evidence']}.json)"
+                )
+            for ref, quote in c.get("highlights", {}).get(qid, {}).items():
+                lines.append(f"  - «{quote}» [{ref}](evidence/{ref}.json)")
+            if q["missing"]:
+                lines.append(f"- {qid} · Требуется подтверждение · {q['missing']}")
+        lines.append("")
     registry = c.get("catalog", {})
     reasons = c.get("unavailable", {})
     lines += ["## Источники", ""]
@@ -43,6 +59,13 @@ def render(c):
                 "",
             ]
         )
+        if q.get("experience"):
+            lines.append("Опыт похожих дел использован при выборе проверок.")
+            for item in q["experience"]:
+                lines.append(
+                    f"- {', '.join(item['steps'])} · подтверждено {item['confirmed']}/{item['cases']}"
+                )
+            lines.append("")
         if q.get("warning"):
             lines.extend([q["warning"], ""])
         d = q["decision"] or q["local"]
@@ -97,7 +120,7 @@ def render(c):
         lines += ["", "### Проверки и версии", ""]
         ruled = set()
         for row in rows:
-            if row["q"] != q["id"] or row["kind"] in {"plan", "review"}:
+            if row["q"] != q["id"] or row["kind"] in MODEL_ROLES:
                 continue
             r = c.receipt(row)
             i = json.loads(row["intent"])
@@ -162,9 +185,7 @@ def render(c):
             )
     receipts = [c.receipt(r) for r in rows if r["result"]]
     durations = {r["id"]: r["end"] - r["start"] for r in receipts}
-    model_time = sum(
-        durations.get(r["id"], 0) for r in rows if r["kind"] in {"split", "plan", "review"}
-    )
+    model_time = sum(durations.get(r["id"], 0) for r in rows if r["kind"] in MODEL_ROLES)
     lines.extend(
         [
             "",

@@ -4,11 +4,14 @@ import asyncio
 import json
 import time
 
+from .access import WAITING
 from .common import clean
+from .roles import LABELS
 
 INTERVAL = 5
 RUNNING = {"запускается", "работает"}
 ACTIONS = {
+    **LABELS,
     "split": "Разбираю жалобу на вопросы",
     "plan": "Выбираю следующую проверку",
     "review": "Проверяю вывод по доказательствам",
@@ -99,6 +102,7 @@ def snapshot(c):
             state = "прервано"
         return {
             "case": c.path.name,
+            "ssh_request": c.get("ssh_request") if state == WAITING else None,
             "state": state,
             "stage": stage.get("label"),
             "stage_since": stage.get("since"),
@@ -130,6 +134,9 @@ def show(state, show_questions=True):
         print(task_line(task), flush=True)
     if state["last_event"]:
         print("Последнее событие:", state["last_event"]["text"], flush=True)
+    if state["state"] == WAITING:
+        print(f"Укажи путь к приватному SSH-ключу для {state['ssh_request']}.", flush=True)
+        print(f"investigate resume {state['case']} --ssh-key /path/to/key", flush=True)
     if state["state"] == "прервано":
         print(f"Для продолжения: investigate resume {state['case']}", flush=True)
     if state["report"]:

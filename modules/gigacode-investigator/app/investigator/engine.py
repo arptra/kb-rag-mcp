@@ -7,10 +7,17 @@ import json
 import re
 import time
 
+from . import memory
+from .access import ssh_url
 from .common import digest, dump
 from .discovery import historical, repositories, seed_call
+from .roles import MODEL_ROLES, allowed_check, catalog_for
 from .sources import KB, available_checks, diagnostic_files, snapshot
-from .store import PROMPT_REV
+from .store import LEGACY_REV, PROMPT_REV
+
+
+class KeyRequired(Exception):
+    """Pause this question after independent work has run."""
 
 
 def phrase(obj, key, size=560):
@@ -49,6 +56,9 @@ class Coordinator:
         self.repos.mkdir(parents=True, exist_ok=True)
         self.catalog = {}
         self.reasons = {}
+        self.legacy = case.get("instructions") == LEGACY_REV
+        self.experience = []
+        self.key_needed = None
 
     async def model(self, qid, role, tag, payload):
         return await self.c.attempt(
@@ -58,11 +68,12 @@ class Coordinator:
             {
                 "role": role,
                 "input_hash": digest(payload),
-                "instructions": PROMPT_REV,
+                "instructions": self.c.get("instructions"),
                 "redirect": tag.startswith("redirect-"),
             },
             {
                 "type": "model",
+                "legacy": self.legacy,
                 "cli": self.cfg["cli"],
                 "payload": payload,
                 "role": role,
@@ -81,6 +92,7 @@ class Coordinator:
         hypotheses=None,
         artifact="",
         source_version=None,
+        transport=None,
     ):
         source = self.sources[name]
         root = str(self.repos / name) if source["kind"] == "git" else None
@@ -103,7 +115,13 @@ class Coordinator:
             tag,
             job["action"],
             intent,
-            {"type": "tool", "source": source, "root": root, "action": job, "version": version},
+            {
+                "type": "tool",
+                "source": transport or source,
+                "root": root,
+                "action": job,
+                "version": version,
+            },
         )
 
     async def source(self, name, initial):
@@ -154,6 +172,8 @@ class Coordinator:
             if key in self.sources:
                 continue
             self.sources[key] = {"kind": "git", **repo}
+            if self.cfg.get("test_image"):
+                self.sources[key]["test_image"] = self.cfg["test_image"]
             self.catalog[key] = {
                 "kind": "git",
                 "description": repo["description"],
@@ -167,6 +187,7 @@ class Coordinator:
             self.reasons[name] = result["error"] or "не удалось клонировать"
             return
         s = self.sources[name]
+        self.reasons.pop(name, None)
         self.catalog[name].update(
             version=result["version"],
             checks=list(available_checks(s, self.repos / name)),
@@ -178,8 +199,31 @@ class Coordinator:
     async def checkout(self, name):
         async with self.repo_locks.setdefault(name, asyncio.Lock()):
             if "version" not in self.catalog[name]:
-                result = await self.action("*", "clone-" + name, name, {"action": "clone"})
+                source = self.sources[name]
+                address = ssh_url(source["url"], self.cfg.get("ssh_base"))
+                if not address and "evidence" in self.catalog[name]:
+                    raise ValueError("Нужна SSH-ссылка из Bitbucket или ssh_base для этого сервера")
+                transport = None
+                tag = "clone-" + name
+                if address:
+                    label = self.catalog[name].get("description") or name
+                    if not self.c.ssh_key or self.key_needed:
+                        raise KeyRequired(label)
+                    transport = dict(source, url=address, ssh_key=self.c.ssh_key)
+                    tag += "-" + str(self.c.get("key_attempt", 0))
+                result = await self.action("*", tag, name, {"action": "clone"}, transport=transport)
                 self.checkout_result(name, result)
+                if (
+                    address
+                    and result["code"]
+                    and re.search(
+                        "permission denied|publickey|load key|bad permissions|identity file",
+                        result["error"],
+                        re.I,
+                    )
+                ):
+                    self.key_needed = label
+                    raise KeyRequired(label)
                 if result["code"]:
                     raise ValueError(f"{name}: {self.reasons[name]}")
 
@@ -190,7 +234,13 @@ class Coordinator:
         return (
             s["kind"] == "mcp"
             and action.get("action") == "call"
-            and historical(s["server"], action["tool"])
+            and (
+                historical(s["server"], action["tool"])
+                or self.catalog[name]
+                .get("tools", {})
+                .get(action["tool"], {})
+                .get("database", False)
+            )
         )
 
     async def start(self):
@@ -268,7 +318,7 @@ class Coordinator:
     def evidence(self, q):
         items = []
         for row in self.c.rows(q["id"]):
-            if row["kind"] in {"plan", "split", "review", "discover"}:
+            if row["kind"] in MODEL_ROLES | {"discover"}:
                 continue
             r = self.c.receipt(row)
             if r:
@@ -291,6 +341,8 @@ class Coordinator:
         evidence = self.evidence(q)
         initial = [e for e in evidence if e["owner"] == "*"]
         recent = [e for e in evidence if e["owner"] != "*"]
+        shown = {e["id"] for e in initial[:48] + recent[-10:]}
+        pinned = [e for e in evidence if e["id"] in q.get("pin", []) and e["id"] not in shown]
         return {
             "question": {
                 k: q[k]
@@ -314,6 +366,8 @@ class Coordinator:
             "notes": q["notes"][-4:],
             "initial": [dict(e, out=e["out"][:650]) for e in initial[:48]],
             "evidence": recent[-10:],
+            "pinned": pinned[-8:],
+            "experience": q.get("experience", []),
         }
 
     def model_catalog(self):
@@ -328,6 +382,7 @@ class Coordinator:
                 schema = spec["schema"]
                 tools[tool] = {
                     "description": spec["description"][:180],
+                    "database": spec.get("database", False),
                     "required": schema.get("required", []),
                     "arguments": {
                         k: v.get("type", v.get("$ref", "")) if isinstance(v, dict) else ""
@@ -430,9 +485,7 @@ class Coordinator:
                 raise ValueError("нужна ссылка на артефакт")
             row = table.get(phrase(obj, id_key))
             if not row or row["kind"] in {
-                "plan",
-                "split",
-                "review",
+                *MODEL_ROLES,
                 "clone",
                 "discover",
                 "describe",
@@ -540,6 +593,7 @@ class Coordinator:
             if e["owner"] == q["id"]
         }
         todo = []
+        waiting = None
         for raw in reply.get("checks", [])[:2] if isinstance(reply.get("checks"), list) else []:
             try:
                 name = phrase(raw, "source") if isinstance(raw, dict) else ""
@@ -621,6 +675,8 @@ class Coordinator:
                         source_version=version,
                     )
                 )
+            except KeyRequired as exc:
+                waiting = exc
             except (ValueError, OSError) as exc:
                 q["notes"].append(str(exc))
         if todo:
@@ -631,16 +687,130 @@ class Coordinator:
                 found |= bool(not r["code"] and r["out"].strip())
                 if r["code"]:
                     q["notes"].append(f"{r['id']}: {r['error']}; сменить источник, версии открыты")
+        if waiting:
+            raise waiting
         return found
+
+    async def recall(self, q):
+        if self.legacy or not self.cfg.get("memory", True) or "features" in q:
+            return
+        result = await self.model(
+            q["id"],
+            "memory",
+            "concepts",
+            {
+                "symptom": q["quote"][:1200],
+                "expected": q["expected"],
+                "observed": q["observed"],
+            },
+        )
+        q["features"] = memory.features(q["quote"], object_result(result).get("concepts"))
+        q["experience"] = memory.rank(self.experience, q["features"], q["goal"])[:3]
+        if q["experience"]:
+            self.c.event(q["id"], f"Найдено похожих стратегий: {len(q['experience'])}")
+        self.c.save(q)
+
+    def pin(self, q, reply):
+        ids = reply.get("pin")
+        if not isinstance(ids, list):
+            return
+        known = {e["id"] for e in self.evidence(q) if not e["code"]}
+        extra = [i for i in ids[:8] if isinstance(i, str) and i in known]
+        q["pin"] = list(dict.fromkeys(q.get("pin", []) + extra))[-8:]
+
+    async def specialists(self, q):
+        if self.legacy:
+            return False
+        ctx = self.context(q)
+        n = q["round"]
+        # A new service, schema or checkout unlocks a subsequent, focused assignment.
+        domains = ["knowledge", "graph"]
+        if q["goal"] != "rule":
+            domains.extend(["logs", "data", "code", "test_engineer"])
+        assigned = q.get("assigned", {})
+        if self.cfg.get("speculation", True) and (n == 0 or q.get("stalls")):
+            domains.append("speculator")
+        roles = {}
+        for role in domains:
+            catalog = catalog_for(role, ctx["catalog"])
+            if not catalog:
+                continue
+            if role == "data" and not any(
+                "tools" not in entry or any(t != "code_graph_data_model" for t in entry["tools"])
+                for entry in catalog.values()
+            ):
+                continue
+            if (
+                role == "code"
+                and n == 0
+                and "graph" in roles
+                and not any(e["kind"] == "git" for e in catalog.values())
+            ):
+                continue
+            new_repository = role == "code" and any(
+                e["kind"] == "git" and name not in assigned.get(role, [])
+                for name, e in catalog.items()
+            )
+            follow_up = role == "data" and n == 1
+            if (
+                role in assigned
+                and role not in q.get("delegate", [])
+                and role != "speculator"
+                and not new_repository
+                and not follow_up
+            ):
+                continue
+            roles[role] = catalog
+        if not roles:
+            return False
+        jobs = [
+            self.model(q["id"], role, f"{role}-{n}", dict(ctx, catalog=catalog, specialist=role))
+            for role, catalog in roles.items()
+        ]
+        answers = await asyncio.gather(*jobs)
+        progress = False
+        pending = None
+        for (role, catalog), result in zip(roles.items(), answers, strict=True):
+            reply = object_result(result)
+            self.pin(q, reply)
+            checks = reply.get("checks", [])
+            if isinstance(checks, list):
+                reply["checks"] = [v for v in checks if allowed_check(role, v, catalog)][
+                    : 1 if role == "speculator" else 2
+                ]
+            try:
+                progress |= await self.checks(q, reply)
+            except KeyRequired as exc:
+                pending = exc
+        if pending:
+            raise pending
+        q["assigned"] = {**assigned, **{role: list(catalog) for role, catalog in roles.items()}}
+        return progress
 
     async def investigate(self, q):
         if q["status"] != "открыт":
             return
+        try:
+            await self.recall(q)
+            await self.rounds(q)
+        except KeyRequired as exc:
+            self.key_needed = str(exc)
+            self.c.save(q)
+
+    async def rounds(self, q):
         while q["round"] < self.cfg["rounds"] and time.time() < self.c.deadline:
             n = q["round"]
+            advanced = await self.specialists(q)
             ctx = self.context(q)
             plan = await self.model(q["id"], "plan", f"plan-{n}", ctx)
             reply = object_result(plan)
+            self.pin(q, reply)
+            delegates = reply.get("delegate")
+            q["delegate"] = (
+                [r for r in delegates[:2] if isinstance(r, str)]
+                if isinstance(delegates, list)
+                else []
+            )
             if plan["code"]:
                 q["notes"].append(plan["error"])
             missing = phrase(reply, "missing")
@@ -682,9 +852,22 @@ class Coordinator:
                                     ][:15],
                                 }
                             )
-                    review = await self.model(
-                        q["id"], "review", f"verdict-{n}", dict(ctx, candidate=d, artifacts=audit)
-                    )
+                    candidate = dict(ctx, candidate=d, artifacts=audit)
+                    if not self.legacy:
+                        challenge = object_result(
+                            await self.model(q["id"], "devil", f"devil-{n}", candidate)
+                        )
+                        objection = phrase(challenge, "objection")
+                        if objection:
+                            q["notes"].append(objection)
+                            self.c.event(q["id"], "Возражение · " + objection)
+                        if challenge.get("checks") and await self.checks(q, challenge):
+                            q["round"] += 1
+                            q["stalls"] = 0
+                            self.c.save(q)
+                            continue
+                        candidate["challenger"] = objection
+                    review = await self.model(q["id"], "review", f"verdict-{n}", candidate)
                     verdict = object_result(review)
                     if verdict.get("accept") is True and phrase(verdict, "reason"):
                         if d["kind"] == "component":
@@ -709,7 +892,7 @@ class Coordinator:
                         )
                         if verdict.get("checks"):
                             reply = verdict
-            progress = await self.checks(q, reply)
+            progress = await self.checks(q, reply) or advanced
             if not progress and (need_review or not d) and time.time() < self.c.deadline:
                 review = await self.model(
                     q["id"],
@@ -750,8 +933,43 @@ class Coordinator:
         self.c.save(q)
         self.c.event(q["id"], "Частичный результат · " + q["missing"])
 
+    async def write_summary(self):
+        if self.legacy or time.time() >= self.c.deadline:
+            return
+        items = {}
+        for q in self.c.questions():
+            d = q["decision"] or q["local"] or {}
+            refs = {d["evidence"]: d["quote"]} if d else {}
+            refs.update({d[k]["id"]: d[k]["quote"] for k in ("history", "rule", "code") if k in d})
+            items[q["id"]] = {
+                "status": q["status"],
+                "summary": d.get("summary"),
+                "missing": q["missing"],
+                "references": refs,
+            }
+        reply = object_result(await self.model("*", "writer", "summary", {"results": items}))
+        order = []
+        highlights = {}
+        if isinstance(reply.get("sections"), list):
+            for section in reply["sections"]:
+                if isinstance(section, dict):
+                    qid = phrase(section, "question")
+                    if qid in items and qid not in order:
+                        order.append(qid)
+                        selected = section.get("references")
+                        if isinstance(selected, list):
+                            verified = items[qid]["references"]
+                            highlights[qid] = {
+                                ref: verified[ref]
+                                for ref in selected[:2]
+                                if isinstance(ref, str) and ref in verified
+                            }
+        self.c.put("highlights", highlights)
+        # Bind every line to the coordinator's validated result, including omissions.
+        self.c.put("summary_order", order + [qid for qid in items if qid not in order])
+
     async def run(self):
-        if self.c.get("instructions") != PROMPT_REV:
+        if not self.legacy and self.c.get("instructions") != PROMPT_REV:
             raise ValueError(
                 "Для продолжения нужна версия инструкций, зафиксированная в state.sqlite"
             )
@@ -778,7 +996,16 @@ class Coordinator:
                 else:
                     self.observe(name, result)
         self.c.put("catalog", self.catalog)
+        if not self.legacy and self.cfg.get("memory", True):
+            await asyncio.to_thread(memory.rebuild, self.c.path.parent, self.cfg, missing_only=True)
+            self.experience = await asyncio.to_thread(
+                memory.load_experience, self.c.path.parent, self.cfg, self.c.path
+            )
         self.c.stage("Проверка гипотез по вопросам")
         await asyncio.gather(*(self.investigate(q) for q in self.c.questions()))
         self.c.put("catalog", self.catalog)
         self.c.put("unavailable", self.reasons | self.cfg.get("unmapped", {}))
+        if self.key_needed:
+            self.c.put("ssh_request", self.key_needed)
+            return
+        await self.write_summary()

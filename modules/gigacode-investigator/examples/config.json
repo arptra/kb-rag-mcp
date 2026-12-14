@@ -4,6 +4,8 @@
     "args": ["--output-format", "text", "--max-tool-calls", "0", "--max-session-turns", "1"]
   },
   "workers": 3,
+  "speculation": true,
+  "memory": true,
   "rounds": 6,
   "timeout": 90,
   "case_seconds": 1200,

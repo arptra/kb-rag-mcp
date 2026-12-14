@@ -12,6 +12,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from .access import git_env
 from .common import LIMIT, clean, dump, proc
 
 SKIP = {
@@ -88,8 +89,8 @@ def response(out="", *, code=0, err="", version="", command=None):
     }
 
 
-def subprocess_result(argv, cwd, timeout, data="", version=""):
-    code, out, err = proc(argv, cwd, data, timeout)
+def subprocess_result(argv, cwd, timeout, data="", version="", *, env=None):
+    code, out, err = proc(argv, cwd, data, timeout, env=env)
     return response(
         out, code=code, err=err or ("таймаут" if code == 124 else ""), version=version, command=argv
     )
@@ -176,11 +177,19 @@ def git_args(*args):
     return ["git", "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never", *args]
 
 
+def git_remote(source, argv, cwd, timeout):
+    key = source.get("ssh_key")
+    result = subprocess_result(git_args(*argv), cwd, timeout, env=git_env(key))
+    if key:
+        result["error"] = result["error"].replace(key, "[SSH]")
+    return result
+
+
 def prepare(s, dest, timeout):
     if s["kind"] != "git":
         raise ValueError("Ожидался Git")
-    result = subprocess_result(
-        git_args("clone", "--no-hardlinks", "--", s["url"], str(dest)), dest.parent, timeout
+    result = git_remote(
+        s, ["clone", "--no-hardlinks", "--", s["url"], str(dest)], dest.parent, timeout
     )
     if result["code"]:
         return result
@@ -413,7 +422,7 @@ def probe(s, timeout=5):
                 else "не найден адаптер",
             )
         if k == "git":
-            r = subprocess_result(git_args("ls-remote", "--", s["url"], "HEAD"), None, timeout)
+            r = git_remote(s, ["ls-remote", "--", s["url"], "HEAD"], None, timeout)
         elif k == "mcp":
             r = mcp(s, "", timeout, probe=True)
             if not r["code"] and "tools" in r:

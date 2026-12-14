@@ -139,11 +139,11 @@ def repositories(payload, server, tool):
     found = {}
 
     def add(label, urls):
-        for url in urls:
-            if remote_url(url):
-                key = "git-" + digest(url)[:14]
-                found.setdefault(key, {"url": url, "description": str(label or url)[:200]})
-                return
+        valid = [url for url in urls if remote_url(url)]
+        if valid:
+            url = min(valid, key=lambda value: value.startswith("https://"))
+            key = "git-" + digest(url)[:14]
+            found.setdefault(key, {"url": url, "description": str(label or url)[:200]})
 
     def visit(node):
         if isinstance(node, list):
@@ -155,7 +155,7 @@ def repositories(payload, server, tool):
         if graph and node.get("type") in ("Repository", "Service") and isinstance(meta, dict):
             add(
                 meta.get("repository") or node.get("label"),
-                [meta.get("source"), meta.get("git_url")],
+                [meta.get(k) for k in ("source", "git_url", "ssh_url", "sshCloneUrl", "clone_url")],
             )
         if repository_tool:
             label = node.get("slug") or node.get("full_name") or node.get("name")
