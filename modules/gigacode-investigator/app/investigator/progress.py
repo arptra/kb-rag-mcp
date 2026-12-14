@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import time
 
 from .access import WAITING
@@ -42,6 +43,22 @@ def describe(kind, intent):
     return " · ".join(brief(p) for p in parts)
 
 
+def activity(q, kind, intent):
+    # Do not pass through document names, repository URLs, prompts, SQL or tool arguments.
+    label = ACTIONS.get(kind, "Проверка")
+    if kind == "review" and intent.get("redirect"):
+        label = "Поиск другой версии"
+    tool = intent.get("action", {}).get("tool")
+    if (
+        kind in {"call", "describe"}
+        and isinstance(tool, str)
+        and re.fullmatch(r"[\w.-]{1,64}", tool)
+    ):
+        label = tool
+    prefix = f"{q} · " if re.fullmatch(r"Q\d+", q) else ""
+    return prefix + label
+
+
 def active_tasks(c, now):
     rows = c.db.execute(
         "SELECT id,q,kind,intent,started,deadline FROM attempts "
@@ -58,6 +75,7 @@ def active_tasks(c, now):
                 "action": r["kind"],
                 "source": intent.get("source", "GigaCode"),
                 "detail": describe(r["kind"], intent),
+                "public_activity": activity("*", r["kind"], intent),
                 "elapsed_seconds": max(0, int(now - r["started"])),
                 "deadline": r["deadline"],
             }

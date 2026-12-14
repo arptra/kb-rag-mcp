@@ -15,6 +15,7 @@ from . import memory
 from .access import WAITING, key_path, ssh_url
 from .common import CASE_HOME, ID, clean, cli_info, config, dump, write
 from .engine import Coordinator
+from .pixel_agents import PixelAgents
 from .progress import INTERVAL, RUNNING, heartbeat, show, snapshot
 from .report import render
 from .sources import probe
@@ -51,6 +52,16 @@ def parser():
         action=argparse.BooleanOptionalAction,
         default=None,
         help="учитывать и сохранять опыт других дел",
+    )
+    office = sub.add_parser("office", help="живой пиксельный офис в терминале")
+    office.add_argument("case_id", nargs="?", help="по умолчанию последнее начатое дело")
+    mode = office.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true", help="один кадр без ожидания")
+    mode.add_argument(
+        "--demo", action="store_true", help="проверить анимацию на примере без обращения к модели"
+    )
+    mode.add_argument(
+        "--web", action="store_true", help="запустить локальный Pixel Agents через Node.js"
     )
     m = sub.add_parser("memory", help="рейтинг стратегий по завершённым делам")
     m.add_argument("--rebuild", action="store_true", help="восстановить индекс из журнала дел")
@@ -119,6 +130,7 @@ def advance(c):
         return
     c.put("status", "работает")
     c.deadline = c.get("deadline")
+    c.office = PixelAgents(c.path)
     try:
         while True:
             paused = c.get("paused_at")
@@ -137,6 +149,7 @@ def advance(c):
             c.put("paused_at", time.time())
             c.stage(f"Для клонирования {requested} нужен путь к SSH-ключу Bitbucket")
             c.event("*", f"Продолжить: investigate resume {c.path.name} --ssh-key /path/to/key")
+            c.office.emit(0, "PermissionRequest")
             c.put("status", WAITING)
             if not sys.stdin.isatty():
                 return
@@ -152,6 +165,7 @@ def advance(c):
                         print(exc, flush=True)
             except EOFError:
                 return
+            c.office.emit(0, "Stop")
             c.put("status", "работает")
         c.stage("Собираю итоговый отчёт")
         render(c)
@@ -167,6 +181,9 @@ def advance(c):
         c.event("*", "Ошибка расследования · " + str(exc))
         c.put("status", "ошибка")
         raise
+    finally:
+        c.office.close()
+        c.office = None
 
 
 def latest(home):
@@ -274,6 +291,10 @@ def main():
     home = a.home.expanduser().resolve()
     try:
         env_key = os.environ.pop("INVESTIGATE_SSH_KEY", None)
+        if a.cmd == "office":
+            from .office import display_office
+
+            return display_office(home, a, latest)
         key = key_path(a.ssh_key or env_key) if hasattr(a, "ssh_key") else None
         if a.cmd in {"run", "doctor", "memory"}:
             if a.config and not a.config.is_file():
@@ -392,7 +413,7 @@ def main():
         print("Ошибка:", clean(str(exc)), file=sys.stderr)
         return 2
     except KeyboardInterrupt:
-        if a.cmd == "status":
+        if a.cmd in {"status", "office"}:
             return 130
         print("Прервано. Для продолжения используйте resume с ID дела.", file=sys.stderr)
         return 130

@@ -45,6 +45,7 @@ class Case:
         self.slots = asyncio.Semaphore(workers)
         self.deadline = 0
         self.ssh_key = None
+        self.office = None
 
     @contextlib.contextmanager
     def lock(self, inherited=None):
@@ -171,6 +172,8 @@ class Case:
             )
             detail = describe(kind, intent)
             self.event(q, detail)
+            if self.office:
+                self.office.start(aid, q, kind, intent)
             job = dict(job, id=aid, timeout=timeout, receipt=str(receipt), intent=intent)
             # Hold guard before spawning and pass the same open-file description to the child.
             with open(receipt.with_suffix(".lock"), "a+") as guard:
@@ -210,6 +213,8 @@ class Case:
                     write(receipt, dump(dict(r, start=now, end=time.time(), id=aid)))
             row = self.db.execute("SELECT * FROM attempts WHERE id=?", (aid,)).fetchone()
             result = self.complete(row)
+            if self.office:
+                self.office.finish(aid, bool(result["code"]))
             outcome = "Готово" if not result["code"] else f"Ошибка {result['code']}"
             error = " · " + brief(result["error"]) if result["error"] else ""
             self.event(
