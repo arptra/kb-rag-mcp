@@ -144,13 +144,21 @@ def run(job):
             objects.append(json.loads(b))
         except ValueError:
             pass
+    if action.get("report"):
+        from .brief import documents
+
+        return {"text": json.dumps(documents(objects), ensure_ascii=False), "repositories": {}}
     candidates = {}
     for obj in objects:
         candidates.update(repositories(obj, source["server"], action["tool"]))
     text = "\n".join(blocks) or json.dumps(structured, ensure_ascii=False)
+    # A service dossier can exceed the text limit. Extract typed edges before truncation.
+    from .routing import graph_hits
+
     return {
         "text": text[:36000],
         "repositories": candidates,
+        "graph_hits": graph_hits(objects, action["tool"]),
         "code_ref": pinned_file(source["server"], action["tool"], action["arguments"], objects),
     }
 

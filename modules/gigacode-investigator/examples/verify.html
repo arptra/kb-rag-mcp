@@ -1,0 +1,64 @@
+<!doctype html><html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Проверка отчёта · Учебный пример на вымышленных данных</title><style>
+:root{color-scheme:light;--ink:#182d33;--accent:#006b55;--line:#d8e1dc;--muted:#52696b}
+*{box-sizing:border-box}body{margin:0;background:#eef3ef;color:var(--ink);font:17px/1.62 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main{max-width:900px;margin:32px auto;background:#fff;padding:56px 7%;box-shadow:0 5px 30px #1438290b;border-top:6px solid var(--accent)}
+header,.eyebrow{display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px;align-items:baseline}
+header{padding-bottom:22px;border-bottom:1px solid var(--line)}
+header b,small,h3{font-size:12px;letter-spacing:.09em;font-weight:650;text-transform:uppercase;color:var(--accent)}
+article{padding:32px 0;border-bottom:1px solid var(--line)}
+h1,h2{font:normal 2.1em/1.16 Georgia,serif;letter-spacing:-.02em;margin:16px 0}
+h2{font-size:1.5em;margin-top:34px}h3{margin:0 0 8px}
+p{margin:0 0 .75em}aside{border-left:3px solid var(--accent);background:#eff8f4;padding:20px 24px;margin:24px 0}
+aside p:last-child,li p:last-child{margin-bottom:0}.open{color:#905313}
+a{color:var(--accent);text-underline-offset:3px}ol{padding:0;list-style:none;margin-bottom:26px}
+li{display:grid;grid-template-columns:44px 1fr;gap:8px;padding:16px 0;border-top:1px solid var(--line)}
+li span{color:var(--accent);font:normal 22px Georgia,serif}li a,footer,.terms{font-size:14px;color:var(--muted)}
+footer{padding-top:20px}details{margin:15px 0}summary{cursor:pointer}blockquote{margin:10px 0;padding-left:16px;border-left:2px solid var(--line)}
+main{overflow-wrap:anywhere}@media(max-width:650px){main{margin:0;padding:26px 5%}h1{font-size:1.8em}li{grid-template-columns:30px 1fr}}
+@media print{body{background:white;font-size:11pt}main{box-shadow:none;margin:0;padding:0}li,aside,details{break-inside:avoid}h1,h2,h3{break-after:avoid}article+article{break-before:page}}
+
+.contradicted,.against{color:#a1342a}.mixed,.unknown{color:#88530b}.supported,.for{color:var(--accent)}
+dl{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin:26px 0}
+dl div{border-top:3px solid;padding:10px 0}
+dt{font-size:14px;line-height:1.3}dd{margin:8px 0 0;font:32px Georgia,serif}
+aside{border-color:#b4711d;background:#fff6e8}
+h2{font-size:1.35em;margin:12px 0 20px;line-height:1.35}
+h3{margin-top:22px}aside h3{color:#88530b;margin-top:0}
+figure{margin:16px 0;break-inside:avoid}
+figcaption,footer,header span{font-size:14px;color:var(--muted)}
+blockquote{white-space:pre-wrap;font-size:16px}
+@media(max-width:700px){dl{grid-template-columns:repeat(2,1fr);gap:8px}}
+@media print{article+article{break-before:auto}blockquote{font-size:10pt}dl{break-inside:avoid}}
+</style><body><main>
+<header><b>Проверка фактов</b><span>Учебный пример на вымышленных данных</span></header>
+<h1>Проверка отчёта</h1><p>Подтверждено 1 из 3. В первую очередь исправьте опровергнутые утверждения. Оценка относится только к выделенным утверждениям.</p><dl>
+<div class="contradicted"><dt>Опровергнуто</dt><dd>1</dd></div>
+<div class="mixed"><dt>Противоречие источников</dt><dd>0</dd></div>
+<div class="unknown"><dt>Недостаточно данных</dt><dd>1</dd></div>
+<div class="supported"><dt>Подтверждено</dt><dd>1</dd></div>
+</dl>
+<article><div class="eyebrow"><small>C1</small><small class="contradicted">Опровергнуто</small></div>
+<h2>«Дату погашения никогда не переносят.»</h2>
+<h3>Что могло опровергнуть вывод</h3><p>Есть ли исключение для выходных?</p>
+<h3>Что удалось установить</h3><p>В правиле есть исключение. Если срок выпадает на выходной, дату сдвигают. Слово «никогда» меняет смысл правила.</p>
+<figure><figcaption><b class="against">Против утверждения</b> · Учебные условия продукта · Поиск по документам · <details class="terms"><summary>Результат поиска</summary><blockquote>calendar.md:1: Если дата погашения выпадает на выходной, её переносят на ближайший рабочий день.</blockquote></details></figcaption><blockquote>Если дата погашения выпадает на выходной, её переносят на ближайший рабочий день.</blockquote></figure>
+<h3>Что сделать дальше</h3><p>Укажем исключение в ответе. Для конкретного платежа сверим дату по графику с рабочим календарём.</p>
+</article>
+<article><div class="eyebrow"><small>C2</small><small class="unknown">Недостаточно данных</small></div>
+<h2>«Кэшбэк начисляют за покупку билетов.»</h2>
+<h3>Что могло опровергнуть вывод</h3><p>Включены ли билеты в исключения?</p>
+<h3>Что удалось установить</h3><p>В доступных документах нет условий начисления кэшбэка за билеты. По ним нельзя определить, положен ли он за покупку.</p>
+<h3>Что сделать дальше</h3><p>Нужны условия программы на дату покупки и категория операции из журнала.</p>
+</article>
+<article><div class="eyebrow"><small>C3</small><small class="supported">Подтверждено</small></div>
+<h2>«Досрочное погашение возможно без комиссии.»</h2>
+<h3>Что могло опровергнуть вывод</h3><p>Взимается ли плата по тарифу?</p>
+<h3>Что удалось установить</h3><p>В условиях продукта прямо указано, что при досрочном погашении комиссия не взимается.</p>
+<figure><figcaption><b class="for">В пользу утверждения</b> · Учебные условия продукта · Поиск по документам · <details class="terms"><summary>Результат поиска</summary><blockquote>rule.md:2: Досрочное погашение возможно без комиссии.
+отчёт клиента.md:5: Досрочное погашение возможно без комиссии.</blockquote></details></figcaption><blockquote>Досрочное погашение возможно без комиссии.</blockquote></figure>
+<h3>Что сделать дальше</h3><p>Сохранить формулировку и указать, к какому продукту она относится.</p>
+</article>
+<footer>Проверка Демонстрация · SHA-256 проверенного текста · 14fad171bfee6bae1f485b48daa6671aab8d0855549fa2e7c228c54dad75fbbc</footer></main></body></html>

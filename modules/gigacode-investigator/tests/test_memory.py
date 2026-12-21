@@ -34,6 +34,10 @@ class Experience(unittest.TestCase):
             self.assertEqual(best["confirmed"], 1)
             self.assertIn("boundary", best["verified_method"]["parameters"])
             self.assertEqual(best["verified_method"]["verification"], "service/fixture")
+            note = call(
+                [*h.base_cmd, "feedback", first.name, "Q2", "Проверь PaymentHandler через граф"]
+            )
+            self.assertEqual(note.returncode, 0, note.stderr)
             again = call(
                 [*h.base_cmd, "run", "--ticket", str(h.ticket), "--no-speculation"],
                 env=dict(os.environ, EXPECT_RECALL="yes"),
@@ -42,6 +46,9 @@ class Experience(unittest.TestCase):
             self.assertIn("Найдено похожих стратегий", again.stdout)
             state = json.loads(call([*h.base_cmd, "status", "--json"]).stdout)
             self.assertNotEqual(first.name, state["case"])
+            self.assertIn("Подсказки оператора из похожих дел", again.stdout)
+            self.assertEqual(state["questions"][0]["hints"], [])
+            self.assertEqual(state["questions"][1]["hints"], ["Проверь PaymentHandler через граф"])
             self.assertEqual(
                 ["установлен", "установлен"], [q["status"] for q in state["questions"]]
             )

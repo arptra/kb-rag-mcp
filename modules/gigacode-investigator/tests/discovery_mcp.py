@@ -9,13 +9,41 @@ data = json.loads((Path(folder) / "stand.json").read_text())
 TOOLS = {
     "lineage": {"code_graph_search": "query", "code_graph_service": "service"},
     "docs": {"search_rules": "query"},
+    "corp-kb": {"kb_search": "query"},
     "scm-tools": {"bitbucket_find_repositories": "keyword", "delete_repository": "slug"},
     "ops": {"lookup_audit": "order"},
     "mcp-db": {"execute_sql": "sql", "list_tables": "schema"},
 }
 
 
+if data.get("passive"):
+    TOOLS["lineage"]["code_graph_evidence"] = "evidence_ids"
+
+
 def dispatch(name, args):
+    if name == "kb_search":
+        return {
+            "query": args["query"],
+            "results": [
+                {
+                    "document_id": "D-27",
+                    "title": "Условия подписки",
+                    "excerpt": "Подписка действует с момента начала. Для проверки используется время обработки события. Время создания может отличаться.",
+                }
+            ],
+        }
+    if name == "code_graph_evidence":
+        assert args == {"evidence_ids": ["edge42"]}
+        return {
+            "items": [
+                {
+                    "repository": data["slug"],
+                    "file": "subscription.py",
+                    "line": 2,
+                    "commit": data["sha"],
+                }
+            ]
+        }
     if name == "code_graph_search":
         return {
             "results": [
@@ -23,6 +51,7 @@ def dispatch(name, args):
                     "type": "BusinessOperation",
                     "service_id": "renewal-engine",
                     "label": "ApplySubscription",
+                    "evidence_ids": ["edge42"] if data.get("passive") else [],
                 }
             ]
         }
@@ -96,7 +125,11 @@ for line in sys.stdin:
                     "description": n,
                     "inputSchema": {
                         "type": "object",
-                        "properties": {TOOLS[role][n]: {"type": "string"}},
+                        "properties": {
+                            TOOLS[role][n]: {
+                                "type": "array" if n == "code_graph_evidence" else "string"
+                            }
+                        },
                         "required": [TOOLS[role][n]],
                     },
                 }

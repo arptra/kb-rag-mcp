@@ -77,7 +77,7 @@ def historical(server, tool):
 
 def seed_call(server, tools, query):
     """Choose one primary KB/graph search whose required arguments we can actually supply."""
-    for name in sorted(tools, key=lambda n: (n not in {"code_graph_search", "kb_search"}, n)):
+    for name in sorted(tools, key=lambda n: (n != "code_graph_search", n != "kb_search", n)):
         if not (
             words(name) & {"search", "find"}
             and words(server + "_" + name)

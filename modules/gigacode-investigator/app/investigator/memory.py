@@ -7,7 +7,7 @@ import sqlite3
 import sys
 from collections import defaultdict
 
-from .common import ID, digest, dump, read_json, write
+from .common import ID, clean, digest, dump, read_json, write
 from .roles import MODEL_ROLES
 from .store import Case
 
@@ -67,6 +67,51 @@ def method_shape(intent):
     }
 
 
+def valid_hint(text):
+    """Only explicitly submitted, short, general search guidance can cross case boundaries."""
+    return (
+        isinstance(text, str)
+        and 3 <= len(text) <= 300
+        and clean(text) == text
+        and not re.search(
+            r"(?i)https?://|git@|@|[/\\]|[\r\n]|\d{4,}|\b[A-Z]{2,}[-_]?[0-9]+\b|"
+            r"\b(?:password|secret|token|bearer|ssh|select|insert|delete|update|drop|пароль|токен)\b",
+            text,
+        )
+    )
+
+
+def feedback(c, question, text):
+    if c.get("status") != "готово":
+        raise ValueError("Подсказку можно добавить после завершения дела")
+    if not c.get("config").get("memory", True):
+        raise ValueError("Для этого дела память была отключена")
+    q = next((v for v in c.questions() if v["id"] == question), None)
+    if not q:
+        raise ValueError("Нет такого вопроса. Проверьте ID вопроса в отчёте")
+    if text == "forget":
+        q.pop("feedback", None)
+    elif valid_hint(text):
+        q["feedback"] = text
+    else:
+        raise ValueError(
+            "Нужна общая подсказка на 3–300 знаков без ID, ключей, ссылок, путей и SQL"
+        )
+    c.save(q)
+    archive(c)
+
+
+def recall_hints(records, query, goal):
+    matches = [
+        (similarity(query, r["features"]), r["hint"])
+        for r in records
+        if r["goal"] == goal and valid_hint(r.get("hint"))
+    ]
+    return list(
+        dict.fromkeys(hint for score, hint in sorted(matches, reverse=True) if score >= 0.3)
+    )[:3]
+
+
 def archive(c):
     records = []
     for q in c.questions():
@@ -96,11 +141,12 @@ def archive(c):
                     failures.append(step)
             elif step not in steps:
                 steps.append(step)
-        if not steps and not failures:
+        if not steps and not failures and not q.get("feedback"):
             continue
         records.append(
             {
                 "method": method,
+                **({"hint": q["feedback"]} if q.get("feedback") else {}),
                 "inconclusive": inconclusive[:12],
                 "features": q.get("features") or features(q["quote"], []),
                 "goal": q["goal"],
@@ -192,6 +238,9 @@ def rank(records, query=None, goal=None):
                         if row["method"]
                     ),
                     None,
+                ),
+                "operator_hints": sorted(
+                    {row["hint"] for _, row in rows if valid_hint(row.get("hint"))}
                 ),
                 "cases": count,
                 "confirmed": wins,

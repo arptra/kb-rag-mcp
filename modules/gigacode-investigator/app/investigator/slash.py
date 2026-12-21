@@ -59,6 +59,27 @@ def dispatch(home, args):
         if text and not ID.fullmatch(text):
             raise ValueError("Допустим один ID дела или /investigate-status без аргументов")
         action = ["status"] + ([text] if text else [])
+    elif args.name == "investigate-verify":
+        if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+            text = text[1:-1]
+        action = ["verify", "--background"]
+        if Path(text).suffix.lower() in {".txt", ".md", ".html"}:
+            action += ["--file", text]
+        elif text:
+            if not ID.fullmatch(text):
+                raise ValueError(
+                    "Используйте /investigate-verify, ID дела или путь к файлу .md, .txt, .html"
+                )
+            action.append(text)
+    elif args.name == "investigate-report":
+        if text and not ID.fullmatch(text):
+            raise ValueError("Используйте /investigate-report или /investigate-report ID")
+        action = ["report"] + ([text] if text else [])
+    elif args.name == "investigate-feedback":
+        parts = text.split(maxsplit=2)
+        if len(parts) != 3 or not ID.fullmatch(parts[0]):
+            raise ValueError("Используйте /investigate-feedback latest Q1 подсказка")
+        action = ["feedback", "--", *parts]
     elif args.name == "investigate-memory":
         if text not in ("", "rebuild"):
             raise ValueError("Используйте /investigate-memory или /investigate-memory rebuild")

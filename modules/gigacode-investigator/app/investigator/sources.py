@@ -159,6 +159,7 @@ def mcp_request(source, action, timeout):
             version=(data.get("code_ref") or {}).get("revision") or source.get("version", ""),
         ),
         repositories=data["repositories"],
+        graph_hits=data.get("graph_hits", []),
         code_ref=data.get("code_ref"),
     )
 

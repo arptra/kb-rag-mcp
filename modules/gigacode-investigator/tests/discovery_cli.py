@@ -2,6 +2,7 @@
 """Only the model is scripted. It learns the identifiers from tool outputs."""
 
 import json
+import os
 import re
 import sys
 
@@ -50,6 +51,51 @@ def plan(ctx):
     }
     order = re.search(r"ORD-\d+", ctx["question"]["quote"])[0]
     role = ctx.get("specialist")
+    if passive := os.environ.get("PASSIVE_MODEL"):
+        # No graph, repository or file proposals. Even an unhelpful model must see source.
+        if role or "read" not in seen:
+            return {"checks": [], "missing": "Мало данных"}
+        assert 'event["created"]' in seen["read"]["out"]
+        code = {"id": seen["read"]["id"], "quote": 'event["created"]'}
+        if passive == "no_history":
+            if ctx.get("implementation"):
+                return {"checks": [], "missing": "Нет записи с SHA попытки"}
+            return {
+                "decision": {
+                    "kind": "implementation",
+                    "summary": "Проверка использует время создания события.",
+                    "code": code,
+                }
+            }
+        if "lookup_audit" not in seen:
+            audit = call("lookup_audit", {"order": order})
+            return {
+                "checks": [
+                    dict(
+                        audit,
+                        predictions=["filter=passed", "filter=blocked"],
+                        hypotheses=["вызов состоялся", "вызов заблокирован"],
+                    )
+                ]
+            }
+        audit = seen["lookup_audit"]
+        return {
+            "decision": {
+                "kind": "trace",
+                "evidence": audit["id"],
+                "quote": "filter=passed",
+                "history": {"id": audit["id"], "quote": json.loads(audit["out"])["record"]},
+                "code": code,
+                "rule": {
+                    "id": seen["search_rules"]["id"],
+                    "quote": "Подписка проверяется на время обработки.",
+                },
+                "summary": "Обработчик сравнивает время создания, а не обработки.",
+                "anchor": order,
+                "operation": "E42",
+                "attempt": "A7",
+            }
+        }
     if role == "knowledge":
         return {"pin": [seen["search_rules"]["id"]]}
     if role == "graph":

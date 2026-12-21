@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import time
+from pathlib import Path
 
 from .access import WAITING
 from .common import clean
@@ -55,7 +56,7 @@ def activity(q, kind, intent):
         and re.fullmatch(r"[\w.-]{1,64}", tool)
     ):
         label = tool
-    prefix = f"{q} · " if re.fullmatch(r"Q\d+", q) else ""
+    prefix = f"{q} · " if re.fullmatch(r"[QC]\d+", q) else ""
     return prefix + label
 
 
@@ -118,11 +119,14 @@ def snapshot(c):
         ).fetchone()[0]
         if state in RUNNING and not owned and not c.owned():
             state = "прервано"
+        report = c.path / ("verify.md" if c.get("verification") else "report.md")
         return {
             "case": c.path.name,
             "ssh_request": c.get("ssh_request") if state == WAITING else None,
             "state": state,
-            "stage": stage.get("label"),
+            "stage": "Проверка завершена"
+            if report.name == "verify.md" and state == "готово"
+            else stage.get("label"),
             "stage_since": stage.get("since"),
             "last_event": latest,
             "questions": qs,
@@ -130,9 +134,7 @@ def snapshot(c):
             "active": tasks if state in RUNNING else [],
             "attempts": attempts,
             "progress_log": str(c.path / "progress.log"),
-            "report": str(c.path / "report.md")
-            if state == "готово" and (c.path / "report.md").is_file()
-            else None,
+            "report": str(report) if state == "готово" and report.is_file() else None,
         }
     finally:
         c.db.execute("COMMIT")
@@ -144,10 +146,14 @@ def show(state, show_questions=True):
         print(f"Этап: {state['stage']}", flush=True)
     qs = state["questions"]
     if qs:
-        print(f"Обработано вопросов: {state['questions_finished']}/{len(qs)}", flush=True)
+        subject = "тезисов" if qs[0]["id"].startswith("C") else "вопросов"
+        print(f"Обработано {subject}: {state['questions_finished']}/{len(qs)}", flush=True)
         if show_questions:
+            from .verify_view import LABELS as verdicts
+
             for q in qs:
-                print(f"{q['id']} · {q['status']} · {brief(q['quote'])}", flush=True)
+                status = verdicts.get(q["status"], q["status"])
+                print(f"{q['id']} · {status} · {brief(q['quote'])}", flush=True)
     for task in state["active"]:
         print(task_line(task), flush=True)
     if state["last_event"]:
@@ -158,4 +164,8 @@ def show(state, show_questions=True):
     if state["state"] == "прервано":
         print(f"Для продолжения: investigate resume {state['case']}", flush=True)
     if state["report"]:
+        report = Path(state["report"])
+        if report.name == "verify.md":
+            print("Результат проверки:", report.with_suffix(".html"), flush=True)
+            print("Данные проверки:", report.with_suffix(".json"), flush=True)
         print("Отчёт:", state["report"], flush=True)

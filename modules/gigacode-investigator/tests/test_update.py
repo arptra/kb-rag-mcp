@@ -112,6 +112,14 @@ class Update(unittest.TestCase):
         self.invoke("update.sh", "--commands-dir", str(self.commands))
         self.assertEqual(other.read_text(), "custom command")
 
+    def test_running_fact_check_blocks_binary_replacement(self):
+        lock = self.cases / ".verifications/verify-f0ad1357fabc/coordinator.lock"
+        lock.parent.mkdir(parents=True)
+        with lock.open("w") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            self.assertIn("verify-f0ad1357fabc", self.invoke("update.sh", code=2))
+            self.assertEqual(self.files(), self.before)
+
     def test_project_command_and_busy_case(self):
         folder = self.home / "harness"
         target = folder / ".gigacode/commands/investigate.md"

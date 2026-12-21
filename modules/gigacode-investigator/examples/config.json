@@ -7,6 +7,8 @@
   "speculation": true,
   "memory": true,
   "rounds": 6,
+  "experiment_passes": 2,
+  "verify_claims": 16,
   "timeout": 90,
   "case_seconds": 1200,
   "checks_per_question": 12,

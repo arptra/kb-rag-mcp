@@ -28,7 +28,15 @@ class Discovery(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             self.exercise(Path(work).resolve(), retry=True)
 
-    def exercise(self, folder, pause=False, retry=False):
+    def test_stalled_model_gets_real_source_and_finishes_from_trace(self):
+        with tempfile.TemporaryDirectory() as work:
+            self.exercise(Path(work).resolve(), passive="trace")
+
+    def test_without_history_reports_mechanism_separately(self):
+        with tempfile.TemporaryDirectory() as work:
+            self.exercise(Path(work).resolve(), passive="no_history")
+
+    def exercise(self, folder, pause=False, retry=False, passive=""):
         slug = "events-ledger-v2"
         order = "ORD-1943"
         repo = folder / "origin"
@@ -53,7 +61,9 @@ class Discovery(unittest.TestCase):
             "handler",
         )
         sha = git(repo, "rev-parse", "HEAD")
-        (folder / "stand.json").write_text(json.dumps({"slug": slug, "order": order, "sha": sha}))
+        (folder / "stand.json").write_text(
+            json.dumps({"slug": slug, "order": order, "sha": sha, "passive": passive})
+        )
         profile = folder / ".gigacode"
         profile.mkdir()
         servers = {
@@ -64,6 +74,10 @@ class Discovery(unittest.TestCase):
             for role in ["lineage", "scm-tools", "docs", "ops", "mcp-db"]
         }
         (profile / "settings.json").write_text(json.dumps({"mcpServers": servers}))
+        if passive == "no_history":
+            servers.pop("ops")
+            servers.pop("mcp-db")
+            (profile / "settings.json").write_text(json.dumps({"mcpServers": servers}))
         cli = folder / "gigacode"
         shutil.copyfile(ROOT / "tests/discovery_cli.py", cli)
         cli.chmod(0o755)
@@ -75,6 +89,7 @@ class Discovery(unittest.TestCase):
             GIGACODE_HOME=str(folder / "user/.gigacode"),
             INVESTIGATE_HOME=str(folder / "cases"),
             INVESTIGATE_CONFIG=str(folder / "no-investigator-config"),
+            PASSIVE_MODEL=passive,
             GIT_CONFIG_COUNT="0",
             GIT_SSH_VARIANT="ssh",
         )
@@ -165,6 +180,42 @@ class Discovery(unittest.TestCase):
             self.assertNotIn(b"opaque key fixture", f.read_bytes())
         with sqlite3.connect(case / "state.sqlite") as db:
             q = json.loads(db.execute("select data from questions").fetchone()[0])
+            if passive:
+                events = list(db.execute("select kind, result from attempts order by started"))
+                calls = [
+                    json.loads(line)[1]
+                    for line in (folder / "invocations.jsonl").read_text().splitlines()
+                ]
+                for name in (
+                    "code_graph_search",
+                    "code_graph_service",
+                    "code_graph_evidence",
+                    "bitbucket_find_repositories",
+                ):
+                    self.assertEqual(calls.count(name), 1, calls)
+                kinds = [e[0] for e in events]
+                self.assertEqual(kinds.count("clone"), 1)
+                self.assertEqual(kinds.count("read"), 1)
+                self.assertLess(kinds.index("read"), kinds.index("plan"))
+                read = json.loads((case / events[kinds.index("read")][1]).read_text())
+                self.assertEqual(read["version"], sha)
+                self.assertIn('event["created"]', read["out"])
+                self.assertEqual(read["intent"]["predictions"], [])
+                report = (case / "report.md").read_text()
+                self.assertIn("subscription.py", report)
+                self.assertIn(sha, report)
+                if passive == "no_history":
+                    self.assertEqual(q["status"], "частичный")
+                    self.assertIsNone(q["decision"])
+                    self.assertTrue(q["implementation"], q)
+                    self.assertIn("Механизм по коду", report)
+                    self.assertIn("`subscription.py:2`", report)
+                    self.assertIn("Связь причины с исходной операцией не установлена", report)
+                    self.assertIn("Нет записи с SHA попытки", report)
+                else:
+                    self.assertEqual(q["status"], "установлен", q)
+                    self.assertEqual(q["decision"]["kind"], "trace")
+                return
             self.assertEqual(q["status"], "установлен", str(q) + run.stdout)
             self.assertEqual((q["operation"], q["attempt"]), ("E42", "A7"))
             roles = {row[0] for row in db.execute("select distinct kind from attempts")}

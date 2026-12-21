@@ -9,11 +9,11 @@ from pathlib import Path
 
 from . import prompts
 from .common import clean, dump, proc, write
-from .roles import INSTRUCTIONS
+from .roles import INSTRUCTIONS, PREVIOUS_INSTRUCTIONS
 from .sources import execute, response
 
 
-def model(cli, role, payload, timeout, legacy=False):
+def model(cli, role, payload, timeout, legacy=False, previous=False):
     instructions = (
         {
             "split": prompts.SPLIT,
@@ -22,8 +22,22 @@ def model(cli, role, payload, timeout, legacy=False):
             "smoke": prompts.SMOKE,
         }
         if legacy
+        else PREVIOUS_INSTRUCTIONS
+        if previous
         else INSTRUCTIONS
     )
+    if role.startswith("claim_"):
+        from .verify_prompts import INSTRUCTIONS as verification
+
+        instructions = verification
+    elif role == "experiment":
+        from .experiments import INSTRUCTION
+
+        instructions = {role: INSTRUCTION}
+    elif role in {"brief", "audit_brief"}:
+        from .brief import INSTRUCTIONS as brief_instructions
+
+        instructions = brief_instructions
     prompt = (
         prompts.COMMON
         + "\n"
@@ -33,6 +47,11 @@ def model(cli, role, payload, timeout, legacy=False):
     )
     with tempfile.TemporaryDirectory(prefix="investigate-cli-") as cwd:
         code, out, err = proc([cli["command"], *cli["args"]], cwd, prompt + "\n", timeout)
+    if code == 55 and "--max-tool-calls" in cli["args"]:
+        return response(
+            code=code,
+            err="GigaCode исчерпал лимит вызовов инструментов. Роль должна передать checks координатору.",
+        )
     if code:
         return response(code=code, err=err or f"CLI завершился с кодом {code}")
     text = out.strip()
@@ -60,7 +79,12 @@ def main():
     try:
         if job["type"] == "model":
             r = model(
-                job["cli"], job["role"], job["payload"], job["timeout"], job.get("legacy", False)
+                job["cli"],
+                job["role"],
+                job["payload"],
+                job["timeout"],
+                job.get("legacy", False),
+                job.get("previous", False),
             )
             r["version"] = job["version"]
         else:

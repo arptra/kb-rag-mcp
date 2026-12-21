@@ -61,7 +61,10 @@ def answer(ctx, instructions):
     if os.environ.get("EXPECT_RECALL"):
         assert ctx["experience"] and ctx["experience"][0]["confirmed"] == 1
         assert "E42" not in json.dumps(ctx["experience"])
-    return plan(ctx)
+    result = plan(ctx)
+    if os.getenv("STALL_UNTIL_EXPERIMENT") and "experiment_pass" not in ctx and "checks" in result:
+        result["checks"] = [v for v in result["checks"] if v["action"] != "test"]
+    return result
 
 
 def plan(ctx):
@@ -116,7 +119,7 @@ def plan(ctx):
     test = next((x for x in ev if x["action"]["action"] == "test"), None)
     source = next((x for x in ev if x["action"]["action"] == "read"), None)
     opts = {
-        "normal": {"created": "10:02", "processed": "10:03"},
+        "normal": {"created": "10:00", "processed": "10:01"},
         "boundary": {"created": "09:59", "processed": "10:01"},
         "active_from": "10:00",
     }

@@ -19,6 +19,9 @@ COMMANDS = (
     "office-demo",
     "investigate-status",
     "investigate-memory",
+    "investigate-feedback",
+    "investigate-report",
+    "investigate-verify",
     "investigate-update",
 )
 

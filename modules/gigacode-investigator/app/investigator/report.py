@@ -19,7 +19,7 @@ def render(c):
         lines += ["## Краткий итог", ""]
         for qid in c.get("summary_order"):
             q = questions[qid]
-            d = q["decision"] or q["local"]
+            d = q["decision"] or q["local"] or q.get("implementation")
             if d:
                 lines.append(
                     f"- {qid} · {q['status']} · {d['summary']} [{d['evidence']}](evidence/{d['evidence']}.json)"
@@ -66,10 +66,21 @@ def render(c):
                     f"- {', '.join(item['steps'])} · подтверждено {item['confirmed']}/{item['cases']}"
                 )
             lines.append("")
+        if q.get("code_status") and q["goal"] != "rule":
+            lines.append("Проверка кода · " + q["code_status"])
+        if q.get("stop"):
+            lines.append("Остановка · " + q["stop"])
         if q.get("warning"):
             lines.extend([q["warning"], ""])
-        d = q["decision"] or q["local"]
+        d = q["decision"] or q["local"] or q.get("implementation")
         if d:
+            if d["kind"] == "implementation":
+                lines += [
+                    "",
+                    "### Механизм по коду",
+                    "",
+                    f"`{d['location']}` · версия `{d['version']}`.",
+                ]
             lines += [
                 d["summary"],
                 "",
@@ -117,6 +128,8 @@ def render(c):
             lines.append(f"[Сохранённый пример с условиями применимости]({method_path}).")
         if q["missing"]:
             lines.append("Недостающее наблюдение: " + q["missing"])
+        if q.get("experiment_count"):
+            lines.append(f"Дополнительных раундов сравнения версий · {q['experiment_count']}.")
         lines += ["", "### Проверки и версии", ""]
         ruled = set()
         for row in rows:
@@ -141,7 +154,12 @@ def render(c):
             for h, p in zip(i["hypotheses"], i["predictions"], strict=True):
                 lines.append(f"  Версия «{h}» предсказывает `{p}`.")
             matches = [p in r["out"] for p in i["predictions"]]
-            if not r["code"] and sum(matches) == 1:
+            if not matches and not r["code"]:
+                lines.append(
+                    "  Поиск источника · "
+                    + ("получены данные" if r["out"].strip() else "нет совпадений")
+                )
+            elif not r["code"] and sum(matches) == 1:
                 if first is None or r["end"] < first:
                     first = r["end"]
                 winner = matches.index(True)

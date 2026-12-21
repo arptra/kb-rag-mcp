@@ -93,12 +93,20 @@ class Slash(unittest.TestCase):
                 "office-demo",
                 "investigate-status",
                 "investigate-memory",
+                "investigate-feedback",
+                "investigate-report",
+                "investigate-verify",
                 "investigate-update",
             },
         )
         self.assertIn("нет сохранённых стратегий", self.slash("investigate-memory"))
         self.assertIn("нет сохранённых стратегий", self.slash("investigate-memory", "rebuild"))
         self.assertIn("совпадает", self.slash("investigate-update", "check"))
+        self.assertIn("ещё нет дел", self.slash("investigate-report", code=2))
+        self.slash("investigate-report", "Q1; touch injected", 2)
+        self.assertIn("ещё нет дел", self.slash("investigate-verify", code=2))
+        self.slash("investigate-verify", "Q1; touch injected", 2)
+        self.slash("investigate-verify", "--help", 2)
         self.assertIn("ещё нет дел", self.slash("investigate-status", code=2))
         self.assertIn("не найдено", self.slash("investigate-status", "old-case", 2))
         self.slash("investigate-status", "Q1; touch injected", 2)
@@ -116,6 +124,14 @@ class Slash(unittest.TestCase):
         self.assertIn("готово", status)
         self.assertIn("report.md", self.slash("investigate-status", h.case.name))
         self.assertIn("подтверждено", self.slash("investigate-memory"))
+        self.slash("investigate-feedback", "latest Q5 пример", 2)
+        self.slash("investigate-feedback", "latest Q1 token=private", 2)
+        self.slash("investigate-feedback", "latest Q1 запись ORD-1943", 2)
+        tip = "Проверь PaymentHandler через граф"
+        self.assertIn(h.case.name, self.slash("investigate-feedback", "latest Q2 " + tip))
+        self.assertIn(tip, self.slash("investigate-memory", "rebuild"))
+        self.assertIn("удалена", self.slash("investigate-feedback", h.case.name + " Q2 forget"))
+        self.assertNotIn(tip, self.slash("investigate-memory", "rebuild"))
 
     def test_add_missing_commands_and_refuse_foreign_names(self):
         for file in self.commands.glob("*.md"):

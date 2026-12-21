@@ -1,0 +1,40 @@
+<!doctype html><html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Разбор обращения · Пример на вымышленных данных</title><style>
+:root{color-scheme:light;--ink:#182d33;--accent:#006b55;--line:#d8e1dc;--muted:#52696b}
+*{box-sizing:border-box}body{margin:0;background:#eef3ef;color:var(--ink);font:17px/1.62 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main{max-width:900px;margin:32px auto;background:#fff;padding:56px 7%;box-shadow:0 5px 30px #1438290b;border-top:6px solid var(--accent)}
+header,.eyebrow{display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px;align-items:baseline}
+header{padding-bottom:22px;border-bottom:1px solid var(--line)}
+header b,small,h3{font-size:12px;letter-spacing:.09em;font-weight:650;text-transform:uppercase;color:var(--accent)}
+article{padding:32px 0;border-bottom:1px solid var(--line)}
+h1,h2{font:normal 2.1em/1.16 Georgia,serif;letter-spacing:-.02em;margin:16px 0}
+h2{font-size:1.5em;margin-top:34px}h3{margin:0 0 8px}
+p{margin:0 0 .75em}aside{border-left:3px solid var(--accent);background:#eff8f4;padding:20px 24px;margin:24px 0}
+aside p:last-child,li p:last-child{margin-bottom:0}.open{color:#905313}
+a{color:var(--accent);text-underline-offset:3px}ol{padding:0;list-style:none;margin-bottom:26px}
+li{display:grid;grid-template-columns:44px 1fr;gap:8px;padding:16px 0;border-top:1px solid var(--line)}
+li span{color:var(--accent);font:normal 22px Georgia,serif}li a,footer,.terms{font-size:14px;color:var(--muted)}
+footer{padding-top:20px}details{margin:15px 0}summary{cursor:pointer}blockquote{margin:10px 0;padding-left:16px;border-left:2px solid var(--line)}
+main{overflow-wrap:anywhere}@media(max-width:650px){main{margin:0;padding:26px 5%}h1{font-size:1.8em}li{grid-template-columns:30px 1fr}}
+@media print{body{background:white;font-size:11pt}main{box-shadow:none;margin:0;padding:0}li,aside,details{break-inside:avoid}h1,h2,h3{break-after:avoid}article+article{break-before:page}}
+</style><body><main>
+<header><b>Разбор обращения</b><span>Пример на вымышленных данных</span></header>
+<article><div class="eyebrow"><small>Q1</small><small class="">Причина подтверждена для этой операции</small></div>
+<h1>Почему подписка не сработала</h1><p>К моменту обработки события подписка уже действовала, но программа её не применила.</p>
+<aside><h3>Вывод</h3><p>Программа проверила подписку на 09:59, когда событие создали. По правилу проверку следовало провести на 10:01, когда событие обработали. Разница в выборе времени изменила результат.</p></aside>
+<h2>Как это проверили</h2><ol>
+<li><span>01</span><div>Сначала выяснили, когда подписка должна действовать. Для этого сверились с правилом проверки подписки. По правилу важно время обработки события. <details class="terms"><summary>Проверка</summary><blockquote>rule.md:1: Подписка проверяется на время обработки.</blockquote></details></div></li>
+<li><span>02</span><div>Чтобы применить правило к обращению, восстановили ход операции. В журнале нашли две отметки. Событие создали в 09:59, а обработали в 10:01. За это время подписка вступила в силу. <details class="terms"><summary>Проверка</summary><blockquote>trace.log:1: op=E42 attempt=A7 filter=passed created=09:59 processed=10:01 sha=52c2fe10eb0415548a44d343945d81f48bb87220</blockquote></details></div></li>
+<li><span>03</span><div>Оставалось понять, почему программа пропустила действующую подписку. Открыли код версии, которая обработала событие. Оказалось, что с началом подписки программа сравнивает время создания события. <details class="terms"><summary>Проверка</summary><blockquote>subscription.py:1: def handle(event, active_from):
+subscription.py:2:     return &quot;applied&quot; if event[&quot;created&quot;] &gt;= active_from else &quot;skipped&quot;</blockquote></details></div></li>
+<li><span>04</span><div>Чтобы проверить влияние этого условия, изменили только время создания. В обоих случаях событие обработали в 10:01. Программа пропустила подписку только для события, созданного до начала её действия. <details class="terms"><summary>Проверка</summary><blockquote>normal=applied
+boundary=skipped
+</blockquote></details></div></li>
+</ol>
+<h2>Что предлагаем</h2><p>Команде разработки стоит проверять подписку на момент обработки события. После исправления нужно повторить оба примера и убедиться, что подписка применяется в каждом из них.</p>
+<div class="terms"><h3>Термины из corp-kb</h3>
+<details><summary><b>Подписка, время создания, время обработки события</b> · Условия подписки · D-27</summary><blockquote>Подписка действует с момента начала. Для проверки используется время обработки события. Время создания может отличаться.</blockquote></details>
+</div></article>
+<footer>Условный пример. Материалы дела и документы corp-kb смоделированы для проверки команды.</footer></main></body></html>

@@ -19,7 +19,7 @@ from .pixel_agents import PixelAgents
 from .progress import INTERVAL, RUNNING, heartbeat, show, snapshot
 from .report import render
 from .sources import probe
-from .store import MODULE, PROMPT_REV, Case
+from .store import MODULE, PROMPT_REV, Case, case_path
 from .worker import model
 
 
@@ -63,6 +63,9 @@ def parser():
             "office-demo",
             "investigate-status",
             "investigate-memory",
+            "investigate-feedback",
+            "investigate-report",
+            "investigate-verify",
             "investigate-update",
         ),
     )
@@ -80,6 +83,16 @@ def parser():
     m = sub.add_parser("memory", help="рейтинг стратегий по завершённым делам")
     m.add_argument("--rebuild", action="store_true", help="восстановить индекс из журнала дел")
     m.add_argument("--json", action="store_true")
+    b = sub.add_parser("report", help="составить разбор для владельца продукта с терминами corp-kb")
+    b.add_argument("case_id", nargs="?", default="latest", help="ID завершённого дела")
+    v = sub.add_parser("verify", help="проверить готовый отчёт по свежим первоисточникам")
+    v.add_argument("case_id", nargs="?", help="ID дела или путь к отчёту")
+    v.add_argument("--file", type=Path, help="файл .md, .txt или .html для проверки")
+    v.add_argument("--background", action="store_true", help="проверять в фоне и вернуть ID")
+    f = sub.add_parser("feedback", help="сохранить подсказку для похожих расследований")
+    f.add_argument("case_id", help="ID завершённого дела или latest")
+    f.add_argument("question", help="например Q1")
+    f.add_argument("hint", nargs="+", help="краткая подсказка без данных клиента или forget")
     for cmd in ("status", "resume", "amend"):
         a = sub.add_parser(cmd)
         if cmd == "status":
@@ -103,7 +116,7 @@ def parser():
             a.add_argument(
                 "--ticket", type=Path, required=True, help="полная исправленная версия тикета"
             )
-    for command in (d, r, sub.choices["resume"], sub.choices["amend"]):
+    for command in (d, r, v, sub.choices["resume"], sub.choices["amend"]):
         command.add_argument("--ssh-key", metavar="PATH", help="путь к SSH-ключу Bitbucket")
     return p
 
@@ -131,7 +144,12 @@ async def work(c):
             cfg["cli"]["command"] = info["path"]
             c.put("config", cfg)
             c.put("cli_version", info["version"] or "неизвестна")
-        await Coordinator(c).run()
+        if c.get("verification"):
+            from .verify import Verifier
+
+            await Verifier(c).run()
+        else:
+            await Coordinator(c).run()
     finally:
         ticker.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -140,7 +158,7 @@ async def work(c):
 
 def advance(c):
     if c.get("status") == "готово":
-        print(c.path / "report.md")
+        print(c.path / ("verify.md" if c.get("verification") else "report.md"))
         return
     c.put("status", "работает")
     c.deadline = c.get("deadline")
@@ -181,6 +199,12 @@ def advance(c):
                 return
             c.office.emit(0, "Stop")
             c.put("status", "работает")
+        if c.get("verification"):
+            from .verify import finish
+
+            finish(c)
+            c.put("status", "готово")
+            return
         c.stage("Собираю итоговый отчёт")
         render(c)
         if c.get("config").get("memory", True):
@@ -314,6 +338,19 @@ def main():
 
             return display_office(home, a, latest)
         key = key_path(a.ssh_key or env_key) if hasattr(a, "ssh_key") else None
+        if a.cmd == "verify":
+            from .verify import prepare
+
+            c = prepare(home, a, latest)
+            c.ssh_key = key
+            with c.lock() as lock:
+                print("Проверка:", c.path.name, flush=True)
+                print("Журнал:", c.path / "progress.log", flush=True)
+                if a.background:
+                    launch_background(c, lock)
+                else:
+                    advance(c)
+            return 0
         if a.cmd in {"run", "doctor", "memory"}:
             if a.config and not a.config.is_file():
                 raise ValueError("Указанный файл конфигурации не найден")
@@ -336,6 +373,8 @@ def main():
                             f"{row['goal']} · подтверждено {row['confirmed']}/{row['cases']} · "
                             f"{row['mean_tool_seconds']} с · {', '.join(row['steps'])}"
                         )
+                        for hint in row["operator_hints"]:
+                            print("Подсказка оператора · " + hint)
                         if row["failed_steps"]:
                             print("Сбои или пустая выдача · " + ", ".join(row["failed_steps"]))
                 return 0
@@ -379,16 +418,38 @@ def main():
                 else:
                     advance(c)
         else:
-            if a.cmd == "status" and a.case_id is None:
+            if (a.cmd == "status" and a.case_id is None) or (
+                a.cmd in {"feedback", "report"} and a.case_id == "latest"
+            ):
                 a.case_id = latest(home)
             if not ID.fullmatch(a.case_id):
                 raise ValueError("Неверный ID дела")
-            c = Case(home / a.case_id)
+            c = Case(case_path(home, a.case_id))
+            if c.get("verification") and a.cmd not in {"status", "resume"}:
+                raise ValueError("Для этой проверки доступны status и resume")
             c.ssh_key = key
             if a.cmd == "status":
                 display(c, a)
                 return 0
             with c.lock(getattr(a, "coordinator_fd", None)) as lock:
+                if a.cmd == "report":
+                    from .brief import generate
+
+                    if a.config and not a.config.is_file():
+                        raise ValueError("Указанный файл конфигурации не найден")
+                    cfg = config(a.config) if a.config else c.get("config")
+                    generate(c, cfg)
+                    return 0
+                if a.cmd == "feedback":
+                    text = " ".join(a.hint).strip()
+                    memory.feedback(c, a.question.upper(), text)
+                    message = (
+                        "Подсказка удалена"
+                        if text == "forget"
+                        else "Подсказка сохранена для похожих дел"
+                    )
+                    print(f"{message} · {c.path.name} · {a.question.upper()}")
+                    return 0
                 if a.cmd == "amend":
                     revised = ticket_text(a.ticket)
                     old = (c.path / "ticket.md").read_text()
@@ -401,6 +462,10 @@ def main():
                             write(
                                 c.path / f"report-v{epoch}.md", (c.path / "report.md").read_text()
                             )
+                        for suffix in ("html", "md"):
+                            brief = c.path / f"brief.{suffix}"
+                            if brief.is_file():
+                                brief.replace(c.path / f"brief-v{epoch}.{suffix}")
                         c.db.execute("BEGIN")
                         try:
                             c.db.execute("DELETE FROM questions")

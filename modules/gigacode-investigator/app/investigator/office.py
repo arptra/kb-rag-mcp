@@ -9,7 +9,7 @@ from .access import WAITING
 from .common import ID
 from .pixel_agents import PixelAgents
 from .progress import RUNNING, activity, snapshot
-from .store import Case
+from .store import Case, case_path
 
 RESET = "\033[0m"
 SKY, MINT, GOLD, CORAL = 117, 121, 222, 210
@@ -62,7 +62,12 @@ ROLES = {
     "devil": "Оппонент",
     "speculator": "Альтернативы",
     "memory": "Память",
+    "experiment": "Эксперименты",
     "writer": "Автор отчёта",
+    "claim_extract": "Тезисы",
+    "claim_probe": "Проверка фактов",
+    "claim_judge": "Оценка",
+    "claim_critic": "Рецензент",
     "call": "Инструмент MCP",
     "discover": "Каталог MCP",
     "describe": "Схема MCP",
@@ -258,7 +263,7 @@ def display_office(home, args, latest):
                     if selected and (not c or selected != c.path.name):
                         if c:
                             c.db.close()
-                        c = Case(home / selected)
+                        c = Case(case_path(home, selected))
                 if c:
                     state = snapshot(c)
                 else:

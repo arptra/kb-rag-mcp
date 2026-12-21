@@ -115,7 +115,7 @@ def check_idle():
     root = Path(
         os.environ.get("INVESTIGATE_HOME") or Path.home() / ".local/state/gigacode-investigator"
     ).expanduser()
-    for path in root.glob("*/coordinator.lock"):
+    for path in (*root.glob("*/coordinator.lock"), *root.glob(".verifications/*/coordinator.lock")):
         with path.open("rb") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -130,7 +130,18 @@ def verify(binary, expected, commands):
         path.read_bytes() != data for path, data in commands.items()
     ):
         raise ValueError("Файлы после обновления отличаются от сборки")
-    for action in ("run", "office", "memory", "status", "doctor", "resume", "amend", "slash"):
+    for action in (
+        "run",
+        "office",
+        "memory",
+        "status",
+        "doctor",
+        "resume",
+        "amend",
+        "report",
+        "verify",
+        "slash",
+    ):
         subprocess.run(
             [str(binary), action, "--help"], stdout=subprocess.DEVNULL, check=True, timeout=15
         )

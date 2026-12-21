@@ -204,6 +204,9 @@ def config(path=None, repo=None):
         v = cfg.setdefault(k, default)
         if type(v) is not int or not 1 <= v <= maximum:
             raise ValueError(f"{k}: допустимый диапазон 1..{maximum}")
+    attempts = cfg.setdefault("experiment_passes", 2)
+    if type(attempts) is not int or not 0 <= attempts <= 4:
+        raise ValueError("experiment_passes должен быть от 0 до 4")
     return cfg
 
 
