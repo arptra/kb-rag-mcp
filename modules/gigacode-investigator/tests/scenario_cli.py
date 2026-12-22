@@ -115,16 +115,21 @@ def answer(ctx, instructions):
                 model["branch"] = {
                     "id": ctx["branches"][0]["id"],
                     "bind": {"event.created": "created", "active_from": "start"},
-                    "then": "applied", "else": "skipped",
+                    "then": "applied",
+                    "else": "skipped",
                 }
                 for probe in model["probes"]:
-                    probe["expected"] = {"observed_branch": "state=skipped", "rival_branch": "state=applied"}
+                    probe["expected"] = {
+                        "observed_branch": "state=skipped",
+                        "rival_branch": "state=applied",
+                    }
             return reply
         if ctx.get("specialist") == "code" and os.getenv("BRANCH_SCENARIO"):
             # The valid read is deliberately behind duplicate unusable proposals.
-            return {"checks": [{"source": "service", "action": "read"}] * 5 + [
-                {"source": "service", "action": "read", "path": "subscription.py", "line": 1}
-            ]}
+            return {
+                "checks": [{"source": "service", "action": "read"}] * 5
+                + [{"source": "service", "action": "read", "path": "subscription.py", "line": 1}]
+            }
         if ctx.get("specialist") == "logs":
             return plan(ctx)
     if "specialist" in ctx:

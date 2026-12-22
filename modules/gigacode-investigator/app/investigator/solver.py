@@ -108,7 +108,7 @@ def _prepare(spec):
         _name(name)
         _check(isinstance(items, list) and items)
         units -= len(items)
-        _check(units >= 0, 'Слишком большая модель эксперимента')
+        _check(units >= 0, "Слишком большая модель эксперимента")
         _check(len({_kind(x) for x in items}) == 1 and len(set(items)) == len(items))
         types[name] = _kind(items[0])
         if name in normal:
@@ -119,7 +119,7 @@ def _prepare(spec):
         budget = [_NODES]
         kind, read = _compile(expr, types, budget)
         units -= _NODES - budget[0]
-        _check(units >= 0, 'Слишком большая модель эксперимента')
+        _check(units >= 0, "Слишком большая модель эксперимента")
         _check(kind is bool, "Ожидается логическое условие")
         return read
 

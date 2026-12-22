@@ -224,7 +224,9 @@ class ScalableSearch(unittest.TestCase):
         self.assertTrue(all(witness["boundary"].values()))
         self.assertTrue(info["optimal"])
         self.assertLess(info["nodes"], 300)
-        self.assertIsNone(solve(model, tried=[witness["boundary"]], backend="python", diagnostics=info))
+        self.assertIsNone(
+            solve(model, tried=[witness["boundary"]], backend="python", diagnostics=info)
+        )
         self.assertTrue(info["complete"])
         self.assertLess(info["nodes"], 1000)
 
@@ -244,10 +246,14 @@ class ScalableSearch(unittest.TestCase):
             info = {}
             spec = activation()
             spec["domains"].update(signed=[-4, 1.25], flag=[True, False], letter=["а", "ё"])
-            spec["constraints"].extend([
-                op("ge", "$signed", 1.15), op("ne", "$flag", 1),
-                op("not", op("eq", "$flag", False)), op("lt", "$letter", "ё")
-            ])
+            spec["constraints"].extend(
+                [
+                    op("ge", "$signed", 1.15),
+                    op("ne", "$flag", 1),
+                    op("not", op("eq", "$flag", False)),
+                    op("lt", "$letter", "ё"),
+                ]
+            )
             if i % 2:
                 spec["constraints"].append(op("lt", "$signed", 0))
             result = solve(spec, backend="z3", diagnostics=info, timeout_ms=8_000)
@@ -261,6 +267,7 @@ class ScalableSearch(unittest.TestCase):
                 self.assertEqual(result["boundary"]["signed"], 1.25)
                 self.assertIs(result["boundary"]["flag"], True)
                 self.assertEqual(result["score"], 1)
+
         with ThreadPoolExecutor(max_workers=3) as pool:
             list(pool.map(run, range(6)))
 
@@ -274,20 +281,38 @@ class ScalableSearch(unittest.TestCase):
                 "normal": {generator.choice(names): generator.choice(domain)},
                 "constraints": [op(generator.choice(["ne", "gt", "le", "ge"]), "$a", "$b")],
                 "hypotheses": [
-                    hypothesis(f"h{h}", op(generator.choice(["lt", "ge", "eq", "ne"]), "$" + generator.choice(names), generator.choice(domain))) for h in range(4)
+                    hypothesis(
+                        f"h{h}",
+                        op(
+                            generator.choice(["lt", "ge", "eq", "ne"]),
+                            "$" + generator.choice(names),
+                            generator.choice(domain),
+                        ),
+                    )
+                    for h in range(4)
                 ],
             }
             possible = [dict(zip(names, row, strict=True)) for row in product(domain, repeat=3)]
             possible = [r for r in possible if evaluate(model["constraints"][0], r)]
             tried = generator.sample(possible, min(len(possible), 2))
+
             def rank(control, boundary):
                 values = list(predictions(model, boundary).values())
                 split = sum(x != y for j, x in enumerate(values) for y in values[:j])
                 common = len(set(predictions(model, control).values())) == 1
                 one = sum(control[k] != boundary[k] for k in names) == 1
                 return split, common, one
-            best = max((rank(c, b) for c in possible if model["normal"].items() <= c.items()
-                        for b in possible if b != c and b not in tried), default=(0, False, False))
+
+            best = max(
+                (
+                    rank(c, b)
+                    for c in possible
+                    if model["normal"].items() <= c.items()
+                    for b in possible
+                    if b != c and b not in tried
+                ),
+                default=(0, False, False),
+            )
             for backend in ["python"] + (["z3"] if i < 10 and find_spec("z3") else []):
                 info = {}
                 answer = solve(model, tried=tried, backend=backend, diagnostics=info)

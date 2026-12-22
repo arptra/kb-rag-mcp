@@ -55,7 +55,19 @@ def view(q):
         ],
         "probes": [
             {
-                **{k: p.get(k) for k in ("id", "source", "field", "fact", "value", "channel", "score", "conflict")},
+                **{
+                    k: p.get(k)
+                    for k in (
+                        "id",
+                        "source",
+                        "field",
+                        "fact",
+                        "value",
+                        "channel",
+                        "score",
+                        "conflict",
+                    )
+                },
                 "supported": sorted(keys.intersection(p["supported"])),
                 "unknown": sorted(keys.intersection(p.get("unknown", []))),
             }
@@ -91,7 +103,9 @@ def _bind(q, s, reads):
     anchors = (
         [q["operation"]]
         if q["operation"]
-        else list(dict.fromkeys(t for t in re.findall(r"[\w-]{3,}", q["quote"]) if re.search(r"\d", t)))
+        else list(
+            dict.fromkeys(t for t in re.findall(r"[\w-]{3,}", q["quote"]) if re.search(r"\d", t))
+        )
     )
     pairs = {}
     for source, r in reads:
@@ -114,16 +128,24 @@ def _observe(co, q, s):
     _bind(q, s, reads)
     fields = {key: spec.get("fields", {}).get(key, key) for key in spec["domains"]}
     records = [
-        (name, r, *resolver.observations(r, q["operation"], q["attempt"], set(fields.values()) | {"sha"}))
+        (
+            name,
+            r,
+            *resolver.observations(r, q["operation"], q["attempt"], set(fields.values()) | {"sha"}),
+        )
         for name, r in reads
     ]
     observed, conflicts = {}, []
     for key, field in fields.items():
         measurements = [
             {"id": r["id"], "source": name, "value": values[field]}
-            for name, r, values, _ in records if field in values
+            for name, r, values, _ in records
+            if field in values
         ]
-        if any(field in disputed for _, _, _, disputed in records) or len({dump(v["value"]) for v in measurements}) > 1:
+        if (
+            any(field in disputed for _, _, _, disputed in records)
+            or len({dump(v["value"]) for v in measurements}) > 1
+        ):
             conflicts.append(key)
         elif measurements:
             observed[key] = measurements[0]
@@ -137,9 +159,13 @@ def _observe(co, q, s):
     shas = {
         value
         for name, _, values, _ in records
-        if name in primary and isinstance(value := values.get("sha"), str) and trial.SHA.fullmatch(value)
+        if name in primary
+        and isinstance(value := values.get("sha"), str)
+        and trial.SHA.fullmatch(value)
     }
-    if len(shas) > 1 or any("sha" in disputed for name, _, _, disputed in records if name in primary):
+    if len(shas) > 1 or any(
+        "sha" in disputed for name, _, _, disputed in records if name in primary
+    ):
         conflicts.append("sha")
     elif shas:
         s["deployed"] = shas.pop()
@@ -160,8 +186,16 @@ def _reconcile(s, p):
         return
     actual = value if isinstance(value, str) else dump(value)
     if p["field"] == s["model"].get("outcome_field"):
-        p["supported"] = [hid for hid, expected in s["predictions"].items() if hid in p["expected"] and expected == actual]
-        p["unknown"] = [hid for hid, expected in s["predictions"].items() if hid not in p["expected"] or expected is None]
+        p["supported"] = [
+            hid
+            for hid, expected in s["predictions"].items()
+            if hid in p["expected"] and expected == actual
+        ]
+        p["unknown"] = [
+            hid
+            for hid, expected in s["predictions"].items()
+            if hid not in p["expected"] or expected is None
+        ]
 
 
 def _resolve(s):
@@ -172,19 +206,34 @@ def _resolve(s):
     for result in _current(s):
         if result["supported"]:
             # Later hypotheses did not predict this run, so it cannot exclude them.
-            mechanisms.intersection_update(set(result["supported"]) | (set(ids)-result["predictions"].keys()))
+            mechanisms.intersection_update(
+                set(result["supported"]) | (set(ids) - result["predictions"].keys())
+            )
     for proof in s["probes"]:
-        proof["unknown"]=sorted(set(ids)-proof["expected"].keys()) if proof["value"] is not None else []
+        proof["unknown"] = (
+            sorted(set(ids) - proof["expected"].keys()) if proof["value"] is not None else []
+        )
         _reconcile(s, proof)
         if proof["value"] is not None:
             alive.intersection_update(proof["supported"] + proof.get("unknown", []))
     s["conflict"] = bool(
-        s["disputed_fields"] or any(p.get("conflict") for p in s["probes"]) or not mechanisms or not alive or not mechanisms & alive
+        s["disputed_fields"]
+        or any(p.get("conflict") for p in s["probes"])
+        or not mechanisms
+        or not alive
+        or not mechanisms & alive
     )
     s["mechanisms"] = sorted(mechanisms)
     s["alive"] = sorted(alive if alive else ids)
-    remaining = resolver.rank(s["model"].get("probes"), s["alive"],history=s["probes"])
-    unknown_outcome = next((p for p in s["probes"] if p["field"]==s["model"].get("outcome_field") and p.get("unknown")),None)
+    remaining = resolver.rank(s["model"].get("probes"), s["alive"], history=s["probes"])
+    unknown_outcome = next(
+        (
+            p
+            for p in s["probes"]
+            if p["field"] == s["model"].get("outcome_field") and p.get("unknown")
+        ),
+        None,
+    )
     if s["disputed_fields"]:
         field = s["disputed_fields"][0]
         s["missing"] = f"Значение {field} в первичной записи спорной попытки"
@@ -268,71 +317,112 @@ def _validate(model):
         raise ValueError("Нужен исполнимый тест или прогноз для первичной записи")
 
 
-
-
 def coverage_read(q, owned):
     """Suggest a Git read on a revision for which the harness supplied coverage."""
     s = q.get("active")
     if not s or not s.get("coverage"):
         return None
-    revisions = {(run["source"],run["sha"]) for run in _current(s) if run.get("code")==0}
+    revisions = {(run["source"], run["sha"]) for run in _current(s) if run.get("code") == 0}
     for hit in s.get("coverage", []):
         path, line = hit["path"], hit["line"]
-        if (hit["source"],hit["sha"]) not in revisions or hit["score"] <= 0:
+        if (hit["source"], hit["sha"]) not in revisions or hit["score"] <= 0:
             continue
-        if not trial.SHA.fullmatch(hit["sha"]) or not re.fullmatch(r"[\w./$-]+",path) or path.startswith(("/", "-")) or ".." in path.split("/") or line<1:
+        if (
+            not trial.SHA.fullmatch(hit["sha"])
+            or not re.fullmatch(r"[\w./$-]+", path)
+            or path.startswith(("/", "-"))
+            or ".." in path.split("/")
+            or line < 1
+        ):
             continue
-        start = max(1, line-4)
+        start = max(1, line - 4)
         if any(
-            e["source"] == hit["source"] and (e.get("version") or e.get("source_version")) == hit["sha"]
-            and e["action"].get("action")=="read" and e["action"].get("path")==path
-            and (e["action"].get("line")==start or (not e.get("code") and f"{path}:{line}:" in e.get("out","")))
+            e["source"] == hit["source"]
+            and (e.get("version") or e.get("source_version")) == hit["sha"]
+            and e["action"].get("action") == "read"
+            and e["action"].get("path") == path
+            and (
+                e["action"].get("line") == start
+                or (not e.get("code") and f"{path}:{line}:" in e.get("out", ""))
+            )
             for e in owned
         ):
             continue
-        return dict(source=hit["source"],action="read",path=path,line=start,revision=hit["sha"],
-                    artifact=f"Проверка строки по покрытию · Ochiai {hit['score']}")
+        return dict(
+            source=hit["source"],
+            action="read",
+            path=path,
+            line=start,
+            revision=hit["sha"],
+            artifact=f"Проверка строки по покрытию · Ochiai {hit['score']}",
+        )
     return None
 
 
 def extend(co, q, receipt_id, extra):
     """Append falsifiable alternatives. Do not retrospectively predict earlier outcomes."""
-    s=q.get("active")
-    if not s or not extra or s.get("pending") or any(e["id"]==receipt_id for e in s.get("extensions",[])):
+    s = q.get("active")
+    if (
+        not s
+        or not extra
+        or s.get("pending")
+        or any(e["id"] == receipt_id for e in s.get("extensions", []))
+    ):
         return False
     try:
-        if (not isinstance(extra,dict) or set(extra)-{"hypotheses","probes"} or
-            any(not isinstance(items,list) for items in extra.values())):
+        if (
+            not isinstance(extra, dict)
+            or set(extra) - {"hypotheses", "probes"}
+            or any(not isinstance(items, list) for items in extra.values())
+        ):
             raise ValueError("В extension разрешены только списки hypotheses и probes")
         old = s["model"]
-        added = extra.get("hypotheses",[])
-        model = dict(old, hypotheses=old["hypotheses"]+added, probes=old.get("probes",[])+extra.get("probes",[]))
+        added = extra.get("hypotheses", [])
+        model = dict(
+            old,
+            hypotheses=old["hypotheses"] + added,
+            probes=old.get("probes", []) + extra.get("probes", []),
+        )
         _validate(model)
         seen = set()
-        for i,h in enumerate(model["hypotheses"]):
-            key=digest([h["when"],h["then"],h["else"]])
-            if key in seen and i>=len(old["hypotheses"]):
+        for i, h in enumerate(model["hypotheses"]):
+            key = digest([h["when"], h["then"], h["else"]])
+            if key in seen and i >= len(old["hypotheses"]):
                 raise ValueError("Такое условие уже проверяется")
             seen.add(key)
-        unique={}
+        unique = {}
         for p in model["probes"]:
-            key=digest([p["source"],p["field"],p["action"],p.get("query"),p.get("tool"),p.get("arguments")])
-            unique.setdefault(key,p)
-        model["probes"]=list(unique.values())
-        count=len(model["probes"])-len(old.get("probes",[]))
-        if not added and count<=0:
+            key = digest(
+                [
+                    p["source"],
+                    p["field"],
+                    p["action"],
+                    p.get("query"),
+                    p.get("tool"),
+                    p.get("arguments"),
+                ]
+            )
+            unique.setdefault(key, p)
+        model["probes"] = list(unique.values())
+        count = len(model["probes"]) - len(old.get("probes", []))
+        if not added and count <= 0:
             return False
-    except (ValueError,RecursionError) as exc:
-        q["notes"].append("Расширение отклонено · "+str(exc)[:220])
+    except (ValueError, RecursionError) as exc:
+        q["notes"].append("Расширение отклонено · " + str(exc)[:220])
         return False
-    s["model"]=model
-    s.setdefault("extensions",[]).append(dict(id=receipt_id,hypotheses=[h["id"] for h in added],probes=count))
+    s["model"] = model
+    s.setdefault("extensions", []).append(
+        dict(id=receipt_id, hypotheses=[h["id"] for h in added], probes=count)
+    )
     if added:
-        s.pop("test_stop",None)
-    _observe(co,q,s)
+        s.pop("test_stop", None)
+    _observe(co, q, s)
     _resolve(s)
     co.c.save(q)
-    co.c.event(q["id"], f"Добавлено версий {len(added)} · независимых проверок {count} · открыто {len(s['alive'])}")
+    co.c.event(
+        q["id"],
+        f"Добавлено версий {len(added)} · независимых проверок {count} · открыто {len(s['alive'])}",
+    )
     return True
 
 
@@ -367,7 +457,7 @@ async def _design(co, q):
         model = reply.get("model") if isinstance(reply, dict) else None
         if model is None:
             return
-        branch=branches.apply(model,branches.mine(co.evidence(q),q["id"]))
+        branch = branches.apply(model, branches.mine(co.evidence(q), q["id"]))
         _validate(model)
     except (ValueError, RecursionError) as exc:
         msg = "Проверяемая модель отклонена · " + str(exc)[:220]
@@ -377,9 +467,9 @@ async def _design(co, q):
         return
     s = q["active"] = dict(model=model, design=result["id"], trials=[], probes=[], skipped=[])
     if branch:
-        s["branch"]=branch
-        co.pin(q,{"pin":[branch["evidence"]]})
-        co.c.event(q["id"],f"Проверяю границу условия · {branch['path']}:{branch['line']}")
+        s["branch"] = branch
+        co.pin(q, {"pin": [branch["evidence"]]})
+        co.c.event(q["id"], f"Проверяю границу условия · {branch['path']}:{branch['line']}")
     _observe(co, q, s)
     _resolve(s)
     co.c.save(q)
@@ -405,18 +495,33 @@ async def _run(co, q, s):
     if len(candidates) < 2:
         return False
     try:
-        search = s.setdefault("search",{})
+        search = s.setdefault("search", {})
         solution = s.get("pending") or await asyncio.to_thread(
-            solver.solve, s["model"], candidates, [v["boundary"] for v in runs],search,
-            backend=co.cfg.get("solver_backend","auto"),
-            timeout_ms=max(1,min(co.cfg.get("solver_timeout_ms",1500),int((co.c.deadline-time.time())*1000))),
-            max_nodes=co.cfg.get("solver_max_nodes",65536)
+            solver.solve,
+            s["model"],
+            candidates,
+            [v["boundary"] for v in runs],
+            search,
+            backend=co.cfg.get("solver_backend", "auto"),
+            timeout_ms=max(
+                1,
+                min(
+                    co.cfg.get("solver_timeout_ms", 1500), int((co.c.deadline - time.time()) * 1000)
+                ),
+            ),
+            max_nodes=co.cfg.get("solver_max_nodes", 65536),
         )
-        co.c.event(q["id"],f"Решатель {search.get('backend','')} · проверено входов {search.get('explored',0)} · " +
-            ("поиск завершён" if search.get("complete") else "поиск ограничен бюджетом"))
+        co.c.event(
+            q["id"],
+            f"Решатель {search.get('backend', '')} · проверено входов {search.get('explored', 0)} · "
+            + ("поиск завершён" if search.get("complete") else "поиск ограничен бюджетом"),
+        )
         if not solution:
-            s["test_stop"] = ("В заданных ограничениях больше нет различающих входов"
-                              if search.get("complete") else "За отведённый бюджет различающий вход не найден. Поиск неполон.")
+            s["test_stop"] = (
+                "В заданных ограничениях больше нет различающих входов"
+                if search.get("complete")
+                else "За отведённый бюджет различающий вход не найден. Поиск неполон."
+            )
             co.c.event(q["id"], s["test_stop"])
             return False
         if not s.get("pending"):
@@ -451,9 +556,9 @@ async def _run(co, q, s):
         )
         entry = trial.record(test, solution, r, contour)
         entry["requested_sha"] = r["intent"]["source_version"]
-        entry["search"]=dict(search)
+        entry["search"] = dict(search)
         s["trials"].append(entry)
-        s["coverage"]=search_policy.ochiai(_current(s))
+        s["coverage"] = search_policy.ochiai(_current(s))
         s.pop("pending")
         _resolve(s)
         co.pin(q, {"pin": [r["id"]]})
@@ -519,7 +624,14 @@ def _options(co, q, s):
         for channel in sorted(resolver.CHANNELS):
             for read in _automatic_reads(co, q, channel):
                 if read["source"] not in excluded:
-                    declared.append(dict(read, fact="Значение поля " + outcome, channel=channel, expected=expected))
+                    declared.append(
+                        dict(
+                            read,
+                            fact="Значение поля " + outcome,
+                            channel=channel,
+                            expected=expected,
+                        )
+                    )
     # Keep direct reads, and carry the best forecast for each channel to other endpoints.
     expanded = list(declared)
     channels = set()
@@ -529,7 +641,9 @@ def _options(co, q, s):
         channels.add(p["channel"])
         for read in _automatic_reads(co, q, p["channel"]):
             if read["source"] != p["source"] and read["source"] not in excluded:
-                expanded.append(dict(read, fact=p["fact"], channel=p["channel"], expected=p["expected"]))
+                expanded.append(
+                    dict(read, fact=p["fact"], channel=p["channel"], expected=p["expected"])
+                )
     candidates = resolver.rank(expanded, s["alive"], excluded, history=s["probes"])
     for p in candidates:
         try:
@@ -560,7 +674,7 @@ async def _probe(co, q, s):
             s["skipped"].append(key)
             continue
         r = receipts[0]
-        assessment=resolver.assess(p,r,q["operation"],q["attempt"],s["predictions"])
+        assessment = resolver.assess(p, r, q["operation"], q["attempt"], s["predictions"])
         if any(v["id"] == r["id"] and v["field"] == p["field"] for v in s["probes"]):
             s["skipped"].append(key)
             continue
@@ -574,7 +688,9 @@ async def _probe(co, q, s):
                 "field": p["field"],
                 "score": p["score"],
                 "expected": p["expected"],
-                "utility":p["utility"], "entropy":p["entropy"], "coverage":p["coverage"],
+                "utility": p["utility"],
+                "entropy": p["entropy"],
+                "coverage": p["coverage"],
                 **assessment,
             }
         )
@@ -605,9 +721,9 @@ async def advance(co, q):
     _observe(co, q, s)
     _resolve(s)
     progress = False
-    slots = co.cfg["checks_per_question"] - sum(e["owner"]==q["id"] for e in co.evidence(q))
-    if slots==1 and not s.get("pending") and s.get("trials") and _room(co,q):
-        progress = await _probe(co,q,s)
+    slots = co.cfg["checks_per_question"] - sum(e["owner"] == q["id"] for e in co.evidence(q))
+    if slots == 1 and not s.get("pending") and s.get("trials") and _room(co, q):
+        progress = await _probe(co, q, s)
     if _room(co, q) or s.get("pending"):
         progress |= await _run(co, q, s)
     if _room(co, q):
@@ -673,11 +789,19 @@ def narrative(q):
             f"Строка с проверяемым условием · {branch['path']}:{branch['line']} "
             f"на SHA {branch['sha']} ({branch['evidence']})."
         )
-    if (search:=s.get("search")) and "backend" in search:
-        lines.append(f"Решатель {search['backend']} · сочетаний в модели {search['combinations']} · "+
-                     ("полнота поиска подтверждена." if search["complete"] else "поиск неполон, могут оставаться другие входы."))
-    for v in s.get("coverage",[])[:3]:
-        lines.append(f"Приоритет для чтения по покрытию · {v['path']}:{v['line']} · Ochiai {v['score']}.")
+    if (search := s.get("search")) and "backend" in search:
+        lines.append(
+            f"Решатель {search['backend']} · сочетаний в модели {search['combinations']} · "
+            + (
+                "полнота поиска подтверждена."
+                if search["complete"]
+                else "поиск неполон, могут оставаться другие входы."
+            )
+        )
+    for v in s.get("coverage", [])[:3]:
+        lines.append(
+            f"Приоритет для чтения по покрытию · {v['path']}:{v['line']} · Ochiai {v['score']}."
+        )
     if s["observed"]:
         lines.append(
             "В истории операции зафиксированы "

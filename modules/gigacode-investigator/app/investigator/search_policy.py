@@ -32,12 +32,30 @@ def _tokens(value):
         if value.get("out") or value.get("graph_hits"):
             value = [value.get("out"), value.get("graph_hits"), value.get("code_ref")]
         elif "quote" in value:
-            keys = ("quote", "operation", "attempt", "observed", "expected", "missing", "goal", "criterion")
+            keys = (
+                "quote",
+                "operation",
+                "attempt",
+                "observed",
+                "expected",
+                "missing",
+                "goal",
+                "criterion",
+            )
             value = [value.get(k) for k in keys]
     text = (value if isinstance(value, str) else _json(value))[:12000]
     text = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", text)
     return set(re.findall(r"[^\W_]{2,}", text.casefold())) - {
-        "null", "true", "false", "как", "что", "или", "почему", "при", "для", "после",
+        "null",
+        "true",
+        "false",
+        "как",
+        "что",
+        "или",
+        "почему",
+        "при",
+        "для",
+        "после",
     }
 
 
@@ -74,7 +92,9 @@ def diverse(items, query, limit):
     for scores, weight in ((lexical, 3.0), (priority, 1.5), (range(len(rows)), 1.0)):
         rank = 1
         previous = None
-        for position, i in enumerate(sorted(range(len(rows)), key=scores.__getitem__, reverse=True), 1):
+        for position, i in enumerate(
+            sorted(range(len(rows)), key=scores.__getitem__, reverse=True), 1
+        ):
             if previous != scores[i]:
                 rank = position
                 previous = scores[i]
@@ -211,10 +231,14 @@ def ochiai(trials):
             line = event.get("line")
             test, outcome = _text(event.get("test")), _text(event.get("outcome"))
             if (
-                not test or outcome not in ("pass", "fail")
-                or not path or ":" in path or not path.isprintable()
+                not test
+                or outcome not in ("pass", "fail")
+                or not path
+                or ":" in path
+                or not path.isprintable()
                 or any(part in ("", ".", "..") for part in path.split("/"))
-                or type(line) is not int or not 0 < line <= 10_000_000
+                or type(line) is not int
+                or not 0 < line <= 10_000_000
             ):
                 continue
             groups[source, sha][test][outcome].add((path, line))
@@ -238,7 +262,15 @@ def ochiai(trials):
             hits = passes[path, line]
             score = count / math.sqrt(failed * (count + hits))
             rows.append(
-                dict(source=source, sha=sha, path=path, line=line, score=score, failed=count, passed=hits)
+                dict(
+                    source=source,
+                    sha=sha,
+                    path=path,
+                    line=line,
+                    score=score,
+                    failed=count,
+                    passed=hits,
+                )
             )
     return sorted(
         rows,

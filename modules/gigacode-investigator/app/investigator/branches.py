@@ -47,13 +47,15 @@ def _guard(path, text):
         match = re.fullmatch(r"(?:}\s*)?(?:else\s+)?if\s*\((.+)\)\s*(?:\{.*|return\b.*)?", code)
         if not match:
             return
-        expr = re.sub(r"\.get([A-Z])(\w*)\(\)", lambda m: "."+m[1].lower()+m[2], match[1])
+        expr = re.sub(r"\.get([A-Z])(\w*)\(\)", lambda m: "." + m[1].lower() + m[2], match[1])
         compare = re.fullmatch(rf"\s*({_REF})\.compareTo\(\s*({_REF})\s*\)\s*([<>]=?)\s*0\s*", expr)
         if compare:
             expr = f"{compare[1]} {compare[3]} {compare[2]}"
         else:
             expr = re.sub(r"(\d)[Ll]\b", r"\1", expr)
-            if not re.fullmatch(rf"\s*(?:{_REF}|{_LITERAL})\s*[<>]=?\s*(?:{_REF}|{_LITERAL})\s*", expr):
+            if not re.fullmatch(
+                rf"\s*(?:{_REF}|{_LITERAL})\s*[<>]=?\s*(?:{_REF}|{_LITERAL})\s*", expr
+            ):
                 return
     else:
         return
@@ -71,8 +73,14 @@ def mine(evidence, qid):
     for row in evidence:
         job = row.get("action", {})
         sha = row.get("version")
-        if (row.get("owner") != qid or not row.get("git") or row.get("code") != 0
-                or not isinstance(sha, str) or not SHA.fullmatch(sha) or job.get("action") != "read"):
+        if (
+            row.get("owner") != qid
+            or not row.get("git")
+            or row.get("code") != 0
+            or not isinstance(sha, str)
+            or not SHA.fullmatch(sha)
+            or job.get("action") != "read"
+        ):
             continue
         for line in row["out"].splitlines():
             hit = re.fullmatch(r"(.+?):([1-9]\d{0,8}): (.{1,479})", line)
@@ -85,9 +93,17 @@ def mine(evidence, qid):
             if not when:
                 continue
             key = "G" + digest([row["source"], sha, hit[1], hit[2], when])[:16]
-            guards[key] = dict(id=key, source=row["source"], path=hit[1], line=int(hit[2]),
-                               sha=sha, evidence=row["id"], expression=hit[3].strip(),
-                               when=when, rival=_RIVAL[when["op"]])
+            guards[key] = dict(
+                id=key,
+                source=row["source"],
+                path=hit[1],
+                line=int(hit[2]),
+                sha=sha,
+                evidence=row["id"],
+                expression=hit[3].strip(),
+                when=when,
+                rival=_RIVAL[when["op"]],
+            )
     return list(guards.values())
 
 
@@ -126,15 +142,23 @@ def apply(model, guards):
         raise ValueError("Проверьте список версий и привязку входов")
     test = model.get("test")
     if test is not None:
-        if not isinstance(test, dict) or test.get("source") != guard["source"] or test.setdefault("revision", guard["sha"]) != guard["sha"]:
+        if (
+            not isinstance(test, dict)
+            or test.get("source") != guard["source"]
+            or test.setdefault("revision", guard["sha"]) != guard["sha"]
+        ):
             raise ValueError("Тест и условие должны относиться к одному репозиторию и SHA")
     for hid, op, label in (
         ("observed_branch", guard["when"]["op"], "Сравнение в исходном коде"),
         ("rival_branch", guard["rival"], "Альтернативная граница сравнения"),
     ):
-        hypotheses.append({
-            "id": hid, "when": dict(op=op, args=args),
-            "description": f"{label} {args[0]} {op} {args[1]}",
-            "then": spec.get("then"), "else": spec.get("else"),
-        })
+        hypotheses.append(
+            {
+                "id": hid,
+                "when": dict(op=op, args=args),
+                "description": f"{label} {args[0]} {op} {args[1]}",
+                "then": spec.get("then"),
+                "else": spec.get("else"),
+            }
+        )
     return guard

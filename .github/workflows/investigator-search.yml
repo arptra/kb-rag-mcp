@@ -9,6 +9,10 @@ permissions:
   contents: read
 jobs:
   regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        pattern: ['test_[a-c]*.py', 'test_[d-r]*.py', 'test_[!a-r]*.py']
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
@@ -23,23 +27,50 @@ jobs:
       - name: Validate modules
         run: python3 -m compileall -q app tests
       - name: Test the offline engine
-        run: |
-          sh scripts/check.sh -p 'test_[a-c]*.py' > "$RUNNER_TEMP/acceptance.log" 2>&1 &
-          first=$!
-          sh scripts/check.sh -p 'test_[d-r]*.py' > "$RUNNER_TEMP/integration.log" 2>&1 &
-          second=$!
-          sh scripts/check.sh -p 'test_[!a-r]*.py' > "$RUNNER_TEMP/solver.log" 2>&1 &
-          third=$!
-          failed=0
-          for pid in "$first" "$second" "$third"; do wait "$pid" || failed=1; done
-          cat "$RUNNER_TEMP/acceptance.log" "$RUNNER_TEMP/integration.log" "$RUNNER_TEMP/solver.log"
-          exit "$failed"
+        env:
+          PATTERN: ${{ matrix.pattern }}
+        run: sh scripts/check.sh -p "$PATTERN"
       - name: Cross-check optional solver
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.pattern == 'test_[!a-r]*.py' }}
         run: |
           python3 -m venv "$RUNNER_TEMP/z3"
           "$RUNNER_TEMP/z3/bin/python" -m pip install --only-binary=:all: z3-solver==4.13.3.0
           PYTHON="$RUNNER_TEMP/z3/bin/python" sh scripts/check.sh -p 'test_solver*.py'
+  package:
+    needs: [regression, style]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Build and verify an offline update
+        run: |
+          module=modules/gigacode-investigator
+          work="$RUNNER_TEMP/module"
+          dist="$RUNNER_TEMP/dist"
+          mkdir "$dist"
+          git clone -q --no-checkout output/gigacode-investigator.bundle "$work"
+          git archive "HEAD:$module" | tar -xf - -C "$work"
+          git -C "$work" add --force --all .
+          git -C "$work" diff --cached --check
+          tree=$(git rev-parse "HEAD:$module")
+          test "$(git -C "$work" write-tree)" = "$tree"
+          git -C "$work" -c user.name='Investigator build' -c user.email=build@localhost commit --allow-empty -qm "Investigator $GITHUB_SHA"
+          git -C "$work" bundle create "$dist/gigacode-investigator.bundle" HEAD refs/heads/main
+          git -C "$work" archive --format=zip --prefix=gigacode-investigator/ --output="$dist/gigacode-investigator.zip" HEAD
+          git clone -q "$dist/gigacode-investigator.bundle" "$RUNNER_TEMP/verified"
+          test "$(git -C "$RUNNER_TEMP/verified" rev-parse 'HEAD^{tree}')" = "$tree"
+          unzip -qt "$dist/gigacode-investigator.zip"
+          cd "$dist"
+          sha256sum gigacode-investigator.* > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gigacode-investigator
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
   style:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -54,6 +85,5 @@ jobs:
           "$RUNNER_TEMP/quality/bin/python" -m pip install --only-binary=:all: ruff==0.11.12
           ruff="$RUNNER_TEMP/quality/bin/ruff"
           files="app/investigator/active.py app/investigator/branches.py app/investigator/code_search.py app/investigator/common.py app/investigator/design.py app/investigator/engine.py app/investigator/experiments.py app/investigator/mcp_query.py app/investigator/memory.py app/investigator/resolver.py app/investigator/routing.py app/investigator/search_policy.py app/investigator/solver.py app/investigator/solver_search.py app/investigator/solver_z3.py app/investigator/sources.py app/investigator/store.py app/investigator/verify.py app/investigator/worker.py tests/scenario_cli.py tests/test_active.py tests/test_branches.py tests/test_code_search.py tests/test_extensions.py tests/test_memory.py tests/test_resolver.py tests/test_search_policy.py tests/test_solver.py"
-          "$ruff" check --select E4,E7,E9,F,I --fix $files
-          "$ruff" format --line-length 100 $files
-          git diff --no-color --relative -U2 -- $files
+          "$ruff" check --select E4,E7,E9,F,I $files
+          "$ruff" format --check --line-length 100 $files

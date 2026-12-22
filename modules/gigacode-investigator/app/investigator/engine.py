@@ -339,7 +339,9 @@ class Coordinator:
                     and not r["code"]
                 ):
                     try:
-                        hits = routing.graph_hits([json.loads(r["out"])], "code_graph_search", query=q.get("quote",""))
+                        hits = routing.graph_hits(
+                            [json.loads(r["out"])], "code_graph_search", query=q.get("quote", "")
+                        )
                     except ValueError:
                         pass
                 items.append(
@@ -960,7 +962,16 @@ class Coordinator:
             if step == 0:
                 self.c.event(q["id"], "Проверяю путь от графа к исходникам")
             found = await self.checks(
-                q, {"checks": [dict(raw, artifact=raw.get("artifact") or "Поиск обработчика по графу и исходникам")]}
+                q,
+                {
+                    "checks": [
+                        dict(
+                            raw,
+                            artifact=raw.get("artifact")
+                            or "Поиск обработчика по графу и исходникам",
+                        )
+                    ]
+                },
             )
             current = [e for e in self.evidence(q) if e["owner"] == q["id"]]
             if len(current) == len(owned):

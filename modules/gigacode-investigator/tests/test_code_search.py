@@ -188,10 +188,14 @@ class GraphRanking(unittest.TestCase):
         self.assertNotIn("NO", str(hits))
 
     def test_same_slug_different_project_is_ambiguous(self):
-        repos = {p: {"kind": "git", "url": f"ssh://git@host/{p}/pay.git"} for p in ("apple", "berry")}
+        repos = {
+            p: {"kind": "git", "url": f"ssh://git@host/{p}/pay.git"} for p in ("apple", "berry")
+        }
 
         def next_repo(repo):
-            hit = dict(service="payment", repository=repo, label="pay", file="src/Payment.java", line=17)
+            hit = dict(
+                service="payment", repository=repo, label="pay", file="src/Payment.java", line=17
+            )
             seen = [event(call("search", query="pay"), "g", hits=[hit], owner="*")]
             return next_step(repos, repos, seen, dict(id="Q1", quote="pay"), "pay", fallback=False)
 

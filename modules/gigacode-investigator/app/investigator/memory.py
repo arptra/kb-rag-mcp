@@ -135,8 +135,7 @@ def feedback(c, question, text):
     if text == "forget":
         q.pop("feedback", None)
     elif valid_hint(text) and not any(
-        q.get(key)
-        and re.search(r"(?<![\w-])" + re.escape(str(q[key])) + r"(?![\w-])", text, re.I)
+        q.get(key) and re.search(r"(?<![\w-])" + re.escape(str(q[key])) + r"(?![\w-])", text, re.I)
         for key in ("operation", "attempt")
     ):
         q["feedback"] = text

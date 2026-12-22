@@ -121,8 +121,12 @@ def graph_hits(objects, tool, query=""):
         if not (hit["service"] or hit["repository"] or hit.get("ids")):
             return
         key = (
-            hit["service"], hit["repository"], hit["label"], hit.get("file"),
-            hit.get("line"), tuple(hit.get("ids", ())),
+            hit["service"],
+            hit["repository"],
+            hit["label"],
+            hit.get("file"),
+            hit.get("line"),
+            tuple(hit.get("ids", ())),
         )
         if key not in hits or hit.get("cost", 0) < hits[key].get("cost", 0):
             hits[key] = hit
@@ -277,8 +281,22 @@ def read_target(e):
 _ROW = re.compile(r"^([^:\n]+):(\d{1,8}): (.*)$", re.M)
 _CALL = re.compile(r"\b([a-zA-Z]\w*)\.(\w+)\s*\(")
 _UTILITY = {
-    "log", "logger", "objects", "math", "system", "string", "optional", "assertions",
-    "list", "map", "set", "collections", "arrays", "stream", "out", "responseentity",
+    "log",
+    "logger",
+    "objects",
+    "math",
+    "system",
+    "string",
+    "optional",
+    "assertions",
+    "list",
+    "map",
+    "set",
+    "collections",
+    "arrays",
+    "stream",
+    "out",
+    "responseentity",
 }
 _METHOD = {"toString", "equals", "hashCode", "get", "set", "build", "builder", "stream", "size"}
 
@@ -299,7 +317,7 @@ def _links(text, fallback):
         if fallback and (name := declared(line)):
             m = re.search(r"\b" + re.escape(name) + r"\s*\(", line, re.I)
             if m and len(name) > 4 and name not in ("handle", "apply", "accept"):
-                yield line[m.start():m.start() + len(name)], "поиск вызывающего кода"
+                yield line[m.start() : m.start() + len(name)], "поиск вызывающего кода"
 
 
 def _follow(owned, reads, keywords, offer, fallback):
@@ -384,12 +402,7 @@ def next_step(catalog, sources, evidence, q, initial, *, fallback):
         sid = h.get("service") or e["action"].get("arguments", {}).get("service")
         return sid if isinstance(sid, str) else ""
 
-    graph = [
-        (e, h)
-        for e in evidence
-        if not e["code"]
-        for h in e.get("graph_hits", [])
-    ]
+    graph = [(e, h) for e in evidence if not e["code"] for h in e.get("graph_hits", [])]
     if not reads:
         probes = symbols or ([initial] if not graph and initial else [])
         for term in probes:
@@ -398,16 +411,25 @@ def next_step(catalog, sources, evidence, q, initial, *, fallback):
             priority = 42 if graph else 105
             for source in catalog:
                 graph_call(
-                    priority, source, "code_graph_search", {"query": term}, None, "поиск символа в графе"
+                    priority,
+                    source,
+                    "code_graph_search",
+                    {"query": term},
+                    None,
+                    "поиск символа в графе",
                 )
 
     visited = _follow(owned, reads, keywords, offer, fallback)
     failed = {
-        e["source"] for e in evidence
-        if e["code"] and e["action"]["action"] == "clone"
+        e["source"]
+        for e in evidence
+        if e["code"]
+        and e["action"]["action"] == "clone"
         and "version" not in catalog.get(e["source"], {})
         and not re.search(
-            r"permission denied|publickey|load key|bad permissions|identity file", e.get("error", ""), re.I
+            r"permission denied|publickey|load key|bad permissions|identity file",
+            e.get("error", ""),
+            re.I,
         )
     }
     candidates = {
@@ -447,8 +469,12 @@ def next_step(catalog, sources, evidence, q, initial, *, fallback):
                     graph_call(22 + score, source, tool, args, e, reason)
             if hit.get("ids"):
                 graph_call(
-                    (70 if active else 55) + score, source, "code_graph_evidence",
-                    {"evidence_ids": hit["ids"]}, e, reason + ", адрес в коде",
+                    (70 if active else 55) + score,
+                    source,
+                    "code_graph_evidence",
+                    {"evidence_ids": hit["ids"]},
+                    e,
+                    reason + ", адрес в коде",
                 )
         # A service label alone is not an SCM address. A neighbour is a lead for
         # graph traversal, not permission to check out every dependency.
@@ -466,7 +492,9 @@ def next_step(catalog, sources, evidence, q, initial, *, fallback):
             if repo not in lookups:
                 lookups[repo] = list(repo_lookup(catalog, repo))
             for raw in lookups[repo]:
-                offer((64 if active else 49) + score, raw, e, reason + ", найти репозиторий " + repo)
+                offer(
+                    (64 if active else 49) + score, raw, e, reason + ", найти репозиторий " + repo
+                )
         if len(matches) != 1:
             continue
         name = matches[0]

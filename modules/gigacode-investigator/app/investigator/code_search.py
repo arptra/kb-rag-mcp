@@ -103,9 +103,7 @@ class CodeSearch:
         if not self.candidates:
             return self.fallback
         avg = max(1, self.length / self.count)
-        idf = {
-            w: math.log(1 + (self.count - df + 0.5) / (df + 0.5)) for w, df in self.df.items()
-        }
+        idf = {w: math.log(1 + (self.count - df + 0.5) / (df + 0.5)) for w, df in self.df.items()}
         hits = []
         for path, path_terms, size, freq, rows in self.candidates:
             norm = 1.2 * (0.25 + 0.75 * size / avg)

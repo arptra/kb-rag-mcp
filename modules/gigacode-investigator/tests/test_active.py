@@ -75,10 +75,20 @@ class ActiveCases(unittest.TestCase):
         repo = self.base / "original"
         code = repo / "subscription.py"
         code.write_text(code.read_text().replace(">=", ">"))
-        git(repo, "-c", "user.name=Fixture", "-c", "user.email=t@example.invalid",
-            "commit", "-qam", "strict boundary")
+        git(
+            repo,
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-qam",
+            "strict boundary",
+        )
         sha = git(repo, "rev-parse", "HEAD")
-        self.audit.write_text(self.audit.read_text().replace(self.h.sha, sha).replace("09:59", "10:00"))
+        self.audit.write_text(
+            self.audit.read_text().replace(self.h.sha, sha).replace("09:59", "10:00")
+        )
         self.peer.write_text("op=E42 attempt=A7 state=skipped\n")
         with patch.dict(os.environ, BRANCH_SCENARIO="true"):
             output = self.h.run()
@@ -88,7 +98,7 @@ class ActiveCases(unittest.TestCase):
         self.assertEqual(ledger["branch"]["sha"], sha)
         self.assertEqual(ledger["branch"]["line"], 2)
         self.assertEqual(ledger["alive"], ["observed_branch"])
-        run, = ledger["trials"]
+        (run,) = ledger["trials"]
         self.assertEqual(run["boundary"]["created"], "10:00")
         self.assertEqual(run["actual"], "skipped")
         self.assertTrue(run["search"]["complete"])
