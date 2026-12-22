@@ -154,6 +154,13 @@ def show(state, show_questions=True):
             for q in qs:
                 status = verdicts.get(q["status"], q["status"])
                 print(f"{q['id']} · {status} · {brief(q['quote'])}", flush=True)
+                if state_q := q.get("active"):
+                    print(
+                        f"Экспериментов {len(state_q['trials'])} · независимых проверок {len(state_q['probes'])} · версий по операции {len(state_q['alive'])}",
+                        flush=True,
+                    )
+                    if q.get("missing") and q["status"] == "частичный":
+                        print("Нужно подтвердить · " + brief(q["missing"], 350), flush=True)
     for task in state["active"]:
         print(task_line(task), flush=True)
     if state["last_event"]:

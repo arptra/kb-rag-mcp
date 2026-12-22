@@ -168,6 +168,12 @@ def config(path=None, repo=None):
             s.setdefault("read_tool", "kb_get_document")
             s.setdefault("read_arguments", {"max_tokens": 1500})
         if s["kind"] == "git":
+            if "contour" in s and (
+                not isinstance(s["contour"], str)
+                or not s["contour"].strip()
+                or len(s["contour"]) > 120
+            ):
+                raise ValueError(f"{name}: укажите короткое имя контура")
             url = s["url"]
             if "://" not in url and not re.match(r"[^/]+@[^:]+:", url):
                 s["url"] = str((path.parent / Path(url).expanduser()).resolve())
@@ -191,7 +197,7 @@ def config(path=None, repo=None):
         raise ValueError("Нужно имя локального test_image для найденных репозиториев")
     if "ssh_base" in cfg and not isinstance(cfg["ssh_base"], str):
         raise ValueError("ssh_base должен быть адресом SSH Bitbucket")
-    for k in ("speculation", "memory"):
+    for k in ("speculation", "memory", "active_experiments"):
         if not isinstance(cfg.setdefault(k, True), bool):
             raise ValueError(f"{k}: требуется true или false")
     for k, default, maximum in (

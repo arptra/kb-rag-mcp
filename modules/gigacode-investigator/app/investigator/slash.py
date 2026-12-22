@@ -58,7 +58,7 @@ def dispatch(home, args):
     if args.name == "investigate-status":
         if text and not ID.fullmatch(text):
             raise ValueError("Допустим один ID дела или /investigate-status без аргументов")
-        action = ["status"] + ([text] if text else [])
+        action = ["metrics"] if text == "metrics" else ["status"] + ([text] if text else [])
     elif args.name == "investigate-verify":
         if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
             text = text[1:-1]

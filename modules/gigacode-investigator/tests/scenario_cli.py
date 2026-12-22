@@ -25,6 +25,59 @@ def check(source, action, predictions, hypotheses, **options):
     )
 
 
+def design(ctx):
+    def time_rule(name, field):
+        return {
+            "id": name,
+            "description": "Обработчик проверяет " + field,
+            "when": {"op": "ge", "args": ["$" + field, "$start"]},
+            "then": "applied",
+            "else": "skipped",
+        }
+
+    return {
+        "model": {
+            "domains": {
+                "created": ["09:58", "09:59", "10:00"],
+                "processed": ["10:01"],
+                "start": ["10:00"],
+            },
+            "constraints": [
+                {"op": "ge", "args": ["$created", "09:59"]},
+                {"op": "le", "args": ["$created", "$processed"]},
+            ],
+            "normal": {"created": "10:00"},
+            "fields": {"start": "active_from"},
+            "outcome_field": "state",
+            "hypotheses": [time_rule("creation", "created"), time_rule("processing", "processed")],
+            "test": {
+                "source": "service",
+                "check": "fixture",
+                "input": {
+                    "normal": {"created": "$normal.created", "processed": "$normal.processed"},
+                    "boundary": {
+                        "created": "$boundary.created",
+                        "processed": "$boundary.processed",
+                    },
+                    "active_from": "$normal.start",
+                },
+            },
+            "probes": [
+                {
+                    "source": name,
+                    "action": "lookup",
+                    "query": "E42 A7",
+                    "channel": "consumer",
+                    "fact": "Состояние подписки у потребителя",
+                    "expected": {"creation": "state=skipped", "processing": "state=applied"},
+                }
+                for name in ["audit", "alias", "peer"]
+            ],
+            "missing": "Состояние подписки у потребителя",
+        }
+    }
+
+
 def answer(ctx, instructions):
     if '"ok":true' in instructions:
         return {"ok": True}
@@ -51,6 +104,11 @@ def answer(ctx, instructions):
         return {"concepts": ["подписка", "пропуск"]}
     if "results" in ctx:
         return {"sections": [{"question": "Q2", "text": "UNSUPPORTED WRITER CLAIM"}]}
+    if os.getenv("SOLVE_SCENARIO"):
+        if ctx.get("active_phase"):
+            return design(ctx)
+        if ctx.get("specialist") == "logs":
+            return plan(ctx)
     if "specialist" in ctx:
         return {"checks": []}
     if "candidate" in ctx:
@@ -64,6 +122,15 @@ def answer(ctx, instructions):
     result = plan(ctx)
     if os.getenv("STALL_UNTIL_EXPERIMENT") and "experiment_pass" not in ctx and "checks" in result:
         result["checks"] = [v for v in result["checks"] if v["action"] != "test"]
+    if os.getenv("SOLVE_SCENARIO"):
+        # This model can describe rival rules but cannot manufacture a concrete test.
+        result["checks"] = [v for v in result.get("checks", []) if v["action"] != "test"]
+        if result.get("decision", {}).get("kind") == "incident":
+            result["decision"]["hypothesis_id"] = "creation"
+            if os.getenv("JSON_HARNESS"):
+                result["decision"].update(
+                    quote='"boundary": "skipped"', control='"normal": "applied"'
+                )
     return result
 
 

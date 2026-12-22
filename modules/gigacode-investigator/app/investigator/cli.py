@@ -80,6 +80,10 @@ def parser():
     mode.add_argument(
         "--web", action="store_true", help="запустить локальный Pixel Agents через Node.js"
     )
+    metrics = sub.add_parser(
+        "metrics", help="сопоставить прежние и активные расследования одинаковых жалоб"
+    )
+    metrics.add_argument("--json", action="store_true")
     m = sub.add_parser("memory", help="рейтинг стратегий по завершённым делам")
     m.add_argument("--rebuild", action="store_true", help="восстановить индекс из журнала дел")
     m.add_argument("--json", action="store_true")
@@ -179,6 +183,7 @@ def advance(c):
             if not requested:
                 break
             c.put("paused_at", time.time())
+            c.put("ssh_prompts", c.get("ssh_prompts", 0) + 1)
             c.stage(f"Для клонирования {requested} нужен путь к SSH-ключу Bitbucket")
             c.event("*", f"Продолжить: investigate resume {c.path.name} --ssh-key /path/to/key")
             c.office.emit(0, "PermissionRequest")
@@ -333,6 +338,11 @@ def main():
 
             return dispatch(home, a)
         env_key = os.environ.pop("INVESTIGATE_SSH_KEY", None)
+        if a.cmd == "metrics":
+            from .metrics import display as show_metrics
+
+            show_metrics(home, a.json)
+            return 0
         if a.cmd == "office":
             from .office import display_office
 
@@ -404,6 +414,7 @@ def main():
             with c.lock() as lock:
                 c.put("config", cfg)
                 c.put("epoch", 1)
+                c.put("ssh_prompts", 0)
                 c.put("created", time.time())
                 c.put("deadline", time.time() + cfg["case_seconds"])
                 c.put("instructions", PROMPT_REV)
@@ -470,6 +481,8 @@ def main():
                         try:
                             c.db.execute("DELETE FROM questions")
                             c.put("epoch", epoch + 1)
+                            c.put("config", {"active_experiments": True, **c.get("config")})
+                            c.put("ssh_prompts", 0)
                             c.put("split_done", False)
                             c.put("instructions", PROMPT_REV)
                             c.put("summary_order", [])

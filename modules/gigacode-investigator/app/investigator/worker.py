@@ -31,13 +31,20 @@ def model(cli, role, payload, timeout, legacy=False, previous=False):
 
         instructions = verification
     elif role == "experiment":
-        from .experiments import INSTRUCTION
+        if payload.get("active_phase"):
+            from .design import INSTRUCTION
+        else:
+            from .experiments import INSTRUCTION
 
         instructions = {role: INSTRUCTION}
     elif role in {"brief", "audit_brief"}:
         from .brief import INSTRUCTIONS as brief_instructions
 
         instructions = brief_instructions
+    if role in {"plan", "review", "devil"} and payload.get("active"):
+        from .design import GUIDANCE
+
+        instructions = {role: instructions[role] + GUIDANCE}
     prompt = (
         prompts.COMMON
         + "\n"

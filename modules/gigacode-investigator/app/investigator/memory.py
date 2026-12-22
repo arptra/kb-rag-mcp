@@ -116,6 +116,11 @@ def archive(c):
     records = []
     for q in c.questions():
         steps, failures, inconclusive = [], [], []
+        measurements = {
+            r["id"]: r["supported"]
+            for key in ("trials", "probes")
+            for r in q.get("active", {}).get(key, [])
+        }
         decision = q["decision"] or q["local"]
         method = None
         elapsed = 0.0
@@ -131,7 +136,11 @@ def archive(c):
             if (
                 predictions
                 and not result["code"]
-                and sum(p in result["out"] for p in predictions) != 1
+                and (
+                    not measurements[row["id"]]
+                    if row["id"] in measurements
+                    else sum(p in result["out"] for p in predictions) != 1
+                )
             ):
                 if step not in inconclusive:
                     inconclusive.append(step)

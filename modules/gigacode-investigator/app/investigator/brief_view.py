@@ -73,6 +73,16 @@ def render(case_id, sections):
         else:
             markdown += ["Успешных проверок нет.", ""]
             html.append("<p>Успешных проверок нет.</p>")
+        if s.get("experiment_results"):
+            markdown += ["### Результаты экспериментов", ""]
+            html.append("<h2>Результаты экспериментов</h2>")
+            for line in s["experiment_results"]:
+                markdown += [md(line), ""]
+                html.append(f"<p>{escape(line)}</p>")
+            if s.get("required_fact"):
+                line = "Необходимый факт · " + s["required_fact"]
+                markdown += [f"**{md(line)}**", ""]
+                html.append(f"<aside>{escape(line)}</aside>")
         markdown += ["### Что предлагаем", "", md(s["proposal"]), "", "### Термины из corp-kb", ""]
         html += [
             f"<h2>Что предлагаем</h2><p>{escape(s['proposal'])}</p>",

@@ -13,7 +13,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import experiments, prompts
+from . import design, experiments, prompts
 from .common import VERSION, digest, dump, read_json, write
 from .progress import brief, describe
 from .roles import INSTRUCTIONS, PREVIOUS_INSTRUCTIONS
@@ -22,7 +22,8 @@ from .sources import response
 LEGACY_REV = digest([VERSION, prompts.COMMON, prompts.SPLIT, prompts.PLAN, prompts.REVIEW])[:16]
 PREVIOUS_REV = digest([VERSION, prompts.COMMON, PREVIOUS_INSTRUCTIONS])[:16]
 ROUTING_REV = digest([VERSION, prompts.COMMON, INSTRUCTIONS])[:16]
-PROMPT_REV = digest([VERSION, prompts.COMMON, INSTRUCTIONS, experiments.INSTRUCTION])[:16]
+EXPERIMENT_REV = digest([VERSION, prompts.COMMON, INSTRUCTIONS, experiments.INSTRUCTION])[:16]
+PROMPT_REV = digest([EXPERIMENT_REV, design.INSTRUCTION, design.GUIDANCE])[:16]
 MODULE = str(Path(__file__).parent.parent)
 WORKER = "import sys;sys.path.insert(0,sys.argv[1]);from investigator.worker import main;main()"
 

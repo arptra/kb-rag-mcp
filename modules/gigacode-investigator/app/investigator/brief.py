@@ -299,6 +299,7 @@ def compose(cli, timeout, context):
 
 
 def generate(case, cfg):
+    from .active import narrative
     from .brief_view import render
 
     if case.get("status") != "готово" or not case.questions():
@@ -319,11 +320,20 @@ def generate(case, cfg):
             "scope": level,
             "missing": q.get("missing", ""),
             "facts": case_facts(case, q, verdict),
+            "experiment_results": narrative(q),
             "kb": kb,
         }
         draft = compose(cli, cfg["timeout"], context)
         sections.append(
-            dict(draft, question=q["id"], level=level, confirmed=bool(q["decision"]), kb=kb)
+            dict(
+                draft,
+                question=q["id"],
+                level=level,
+                confirmed=bool(q["decision"]),
+                kb=kb,
+                experiment_results=narrative(q),
+                required_fact=q.get("missing", "") if q.get("active") else "",
+            )
         )
     md, html = render(case.path.name, sections)
     # Nothing is published until all questions and their citations have passed review.

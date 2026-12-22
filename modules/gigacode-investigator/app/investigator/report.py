@@ -1,8 +1,13 @@
 import json
 import shlex
 
+from .active import narrative
 from .common import dump, write
 from .roles import MODEL_ROLES
+
+
+def sentence(text):
+    return text if text.endswith((".", "?", "!", "…")) else text + "."
 
 
 def render(c):
@@ -15,6 +20,11 @@ def render(c):
     ]
     rows = c.rows()
     questions = {q["id"]: q for q in c.questions()}
+    journals = {qid: q["active"] for qid, q in questions.items() if q.get("active")}
+    if journals:
+        path = f"experiments-v{c.get('epoch')}.json"
+        write(c.path / path, json.dumps(journals, ensure_ascii=False, indent=2))
+        lines.extend([f"[Машинные условия, прогнозы, входы и события экспериментов]({path})", ""])
     if c.get("summary_order"):
         lines += ["## Краткий итог", ""]
         for qid in c.get("summary_order"):
@@ -54,8 +64,8 @@ def render(c):
                 "",
                 f"**Результат:** {q['status']}.",
                 "",
-                f"Ожидание: {q['expected']}. Источник правила по тикету: {q['rule_source']}.",
-                f"Со слов автора: {q['observed']}. Критерий ответа: {q['criterion']}.",
+                f"Ожидание · {sentence(q['expected'])} Источник правила по тикету · {sentence(q['rule_source'])}",
+                f"Со слов автора · {sentence(q['observed'])} Критерий ответа · {sentence(q['criterion'])}",
                 "",
             ]
         )
@@ -128,6 +138,12 @@ def render(c):
             lines.append(f"[Сохранённый пример с условиями применимости]({method_path}).")
         if q["missing"]:
             lines.append("Недостающее наблюдение: " + q["missing"])
+        state = q.get("active", {})
+        measured = {v["id"]: v for key in ("trials", "probes") for v in state.get(key, [])}
+        if state:
+            lines.extend(["", "### Что удалось различить", ""])
+            lines.extend("- " + line for line in narrative(q))
+            lines.append("")
         if q.get("experiment_count"):
             lines.append(f"Дополнительных раундов сравнения версий · {q['experiment_count']}.")
         lines += ["", "### Проверки и версии", ""]
@@ -151,6 +167,21 @@ def render(c):
                 lines.append(f"  Версия: `{r['version']}`.")
             if "input" in i["action"]:
                 lines.append(f"  JSON на stdin: `{dump(i['action']['input'])}`.")
+            if r["id"] in measured:
+                m = measured[r["id"]]
+                if "predictions" in m:
+                    lines.append(
+                        f"  Прогнозы на контроле `{dump(m['control'])}`, на проверяемом входе `{dump(m['predictions'])}`."
+                    )
+                else:
+                    lines.append(f"  Прогнозы для независимой проверки `{dump(m['expected'])}`.")
+                if m["supported"]:
+                    if first is None or r["end"] < first:
+                        first = r["end"]
+                    lines.append("  Совпадение с прогнозом · " + ", ".join(m["supported"]) + ".")
+                else:
+                    lines.append("  Результат не подтверждает ни один прогноз однозначно.")
+                continue
             for h, p in zip(i["hypotheses"], i["predictions"], strict=True):
                 lines.append(f"  Версия «{h}» предсказывает `{p}`.")
             matches = [p in r["out"] for p in i["predictions"]]
@@ -172,7 +203,9 @@ def render(c):
                 lines.append("  Проверка не завершена: " + r["error"] + ".")
             else:
                 lines.append("  Результат не разделяет версии.")
-        if q["hypotheses"]:
+        # Active questions already list reconciled alternatives. Earlier free-text
+        # guesses may duplicate them or have been contradicted by the primary record.
+        if q["hypotheses"] and not state:
             established = set()
             if d:
                 for row in rows:

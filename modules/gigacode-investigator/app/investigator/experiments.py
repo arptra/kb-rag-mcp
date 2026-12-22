@@ -45,10 +45,12 @@ def meaningful(result):
     return value not in (None, {}, [], "")
 
 
-def comparisons(case, qid):
+def comparisons(case, qid, active=None):
     rows = []
+    # Solver runs and resolver reads carry the complete, typed comparison in context.active.
+    typed = {r["id"] for key in ("trials", "probes") for r in (active or {}).get(key, [])}
     for row in case.rows(qid):
-        if row["q"] != qid or not row["result"]:
+        if row["q"] != qid or not row["result"] or row["id"] in typed:
             continue
         intent = json.loads(row["intent"])
         predictions = intent.get("predictions", [])

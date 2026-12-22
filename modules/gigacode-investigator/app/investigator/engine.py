@@ -7,13 +7,13 @@ import json
 import re
 import time
 
-from . import experiments, memory, routing
+from . import active, experiments, memory, routing, trial
 from .access import ssh_url
 from .common import digest, dump
 from .discovery import historical, repositories, seed_call
 from .roles import MODEL_ROLES, allowed_check, catalog_for
 from .sources import KB, available_checks, diagnostic_files, snapshot
-from .store import LEGACY_REV, PREVIOUS_REV, PROMPT_REV, ROUTING_REV
+from .store import EXPERIMENT_REV, LEGACY_REV, PREVIOUS_REV, PROMPT_REV, ROUTING_REV
 
 
 class KeyRequired(Exception):
@@ -57,6 +57,11 @@ class Coordinator:
         self.catalog = {}
         self.reasons = {}
         self.legacy = case.get("instructions") == LEGACY_REV
+        self.active = (
+            case.get("instructions") == PROMPT_REV
+            and self.cfg.get("active_experiments", True)
+            and self.cfg.get("experiment_passes", 2) > 0
+        )
         self.experience = []
         self.key_needed = None
 
@@ -393,7 +398,8 @@ class Coordinator:
             "operator_hints": q.get("hints", []),
             "implementation": q.get("implementation"),
             "code_status": q.get("code_status", ""),
-            "comparisons": experiments.comparisons(self.c, q["id"])[-10:],
+            **({"active": active.view(q)} if q.get("active") else {}),
+            "comparisons": experiments.comparisons(self.c, q["id"], q.get("active"))[-10:],
             "missing": q.get("missing", ""),
         }
 
@@ -514,6 +520,7 @@ class Coordinator:
         """Check evidence provenance and precommitted predictions before requesting semantic review."""
         if not isinstance(d, dict):
             raise ValueError("нет структуры вывода")
+        active.check_conclusion(q, d)
         table = {r["id"]: r for r in self.c.rows(q["id"])}
 
         def cited(obj, id_key="id"):
@@ -572,11 +579,22 @@ class Coordinator:
 
         row, res, intent = cited(d, "evidence")
         ps = intent["predictions"]
+        ledger = q.get("active", {})
+        measured = next((v for v in ledger.get("trials", []) if v["id"] == row["id"]), None)
+        probe = next((v for v in ledger.get("probes", []) if v["id"] == row["id"]), None)
+        if measured and not trial.quotes(
+            measured, measured, phrase(d, "quote", 1200), phrase(d, "control")
+        ):
+            raise ValueError(
+                "Требуются точные поля результата и контроля завершённого эксперимента"
+            )
+        if probe and (not probe["supported"] or d.get("hypothesis_id") not in probe["supported"]):
+            raise ValueError("Независимый источник не подтвердил эту версию")
         if (
             row["q"] != q["id"]
             or not experiments.meaningful(res)
             or len(ps) != 2
-            or sum(p in res["out"] for p in ps) != 1
+            or (not measured and not probe and sum(p in res["out"] for p in ps) != 1)
         ):
             raise ValueError("проверка не различила две заранее записанные версии")
         rule, _, rule_intent = cited(d.get("rule"))
@@ -603,19 +621,23 @@ class Coordinator:
                 raise ValueError("требуется чтение кода фиксированного SHA")
             if kind != "trace":
                 control = phrase(d, "control")
-                winner = next(p for p in ps if p in res["out"])
+                winner = next((p for p in ps if p in res["out"]), "")
                 if (
                     row["kind"] != "test"
                     or sha != res["version"]
                     or intent["source"] != code_intent["source"]
                     or not control
-                    or not any(
-                        control in line and winner not in line for line in res["out"].splitlines()
+                    or (
+                        not measured
+                        and not any(
+                            control in line and winner not in line
+                            for line in res["out"].splitlines()
+                        )
                     )
                 ):
                     raise ValueError("нужны тест обработчика и отдельный контроль на том же SHA")
             if kind in {"incident", "trace"}:
-                hr, _, hi = cited(d.get("history"))
+                hr, hr_result, hi = cited(d.get("history"))
                 h = d["history"]["quote"]
 
                 operation = q["operation"] or phrase(d, "operation")
@@ -644,6 +666,8 @@ class Coordinator:
                     )
                 ):
                     raise ValueError("нужна запись конкретной операции, попытки и SHA")
+                if ledger:
+                    active.check_history(self, q, hr_result, sha, d)
                 if kind == "trace" and hr["id"] != row["id"]:
                     raise ValueError("трассировка должна быть различающей проверкой")
         else:
@@ -657,10 +681,12 @@ class Coordinator:
             fields.add("control")
         if kind in {"incident", "trace"}:
             fields.add("history")
+            if q.get("active"):
+                fields.add("hypothesis_id")
             fields.update(k for k in ("operation", "attempt", "anchor") if k in d)
         return {key: d[key] for key in fields}
 
-    async def checks(self, q, reply, *, experiment=False):
+    async def checks(self, q, reply, *, experiment=False, receipts=None):
         found = False
         for h in reply.get("hypotheses", []) if isinstance(reply.get("hypotheses"), list) else []:
             if isinstance(h, str) and h[:400] not in q["hypotheses"]:
@@ -677,7 +703,7 @@ class Coordinator:
         for raw in options[: 4 if experiment else 2] if isinstance(options, list) else []:
             if len(todo) >= 2 or time.time() >= self.c.deadline:
                 break
-            if len(prior) >= self.cfg["checks_per_question"]:
+            if receipts is None and len(prior) >= self.cfg["checks_per_question"]:
                 q["notes"].append("Исчерпан бюджет инструментальных проверок")
                 break
             try:
@@ -734,13 +760,22 @@ class Coordinator:
                 key = digest([name, job, version])
                 if key in prior:
                     old = prior[key]
-                    if old.get("round") != q["round"]:
+                    if receipts is not None and old.get("id"):
+                        receipts.append(
+                            self.c.receipt(
+                                next(row for row in self.c.rows(q["id"]) if row["id"] == old["id"])
+                            )
+                        )
+                    elif old.get("round") != q["round"]:
                         q["repeats"] += 1
                         q["notes"].append(
                             "Этот вход уже проверен; смените границу или источник: "
                             + str(old.get("id", ""))
                         )
                     continue
+                if len(prior) >= self.cfg["checks_per_question"]:
+                    q["notes"].append("Исчерпан бюджет инструментальных проверок")
+                    break
                 prior[key] = {"round": q["round"]}
                 for h in hyps:
                     if h not in q["hypotheses"]:
@@ -763,6 +798,8 @@ class Coordinator:
                 q["notes"].append(str(exc))
         if todo:
             results = await asyncio.gather(*todo)
+            if receipts is not None:
+                receipts.extend(results)
             for r in results:
                 if r.get("intent"):
                     self.observe(r["intent"]["source"], r)
@@ -812,7 +849,7 @@ class Coordinator:
         extra = [i for i in ids[:8] if isinstance(i, str) and i in known]
         q["pin"] = list(dict.fromkeys(q.get("pin", []) + extra))[-8:]
 
-    async def specialists(self, q):
+    async def specialists(self, q, *, deferred=None):
         if self.legacy:
             return False
         ctx = self.context(q)
@@ -880,6 +917,9 @@ class Coordinator:
                     reply["checks"] = [v for v in checks if allowed_check(role, v, catalog)][
                         : 1 if role == "speculator" else 2
                     ]
+                if deferred is not None and role == "test_engineer" and isinstance(checks, list):
+                    deferred.extend(v for v in reply["checks"] if v.get("action") == "test")
+                    reply["checks"] = [v for v in reply["checks"] if v.get("action") != "test"]
                 try:
                     progress |= await self.checks(q, reply)
                 except KeyRequired as exc:
@@ -997,9 +1037,15 @@ class Coordinator:
                 # Preserve independent audit/DB results even when the checkout must wait.
                 await self.specialists(q)
                 raise
-            advanced |= await self.specialists(q)
+            proactive = self.active and q["goal"] == "incident"
+            deferred = [] if proactive else None
+            advanced |= await self.specialists(q, deferred=deferred)
             advanced |= await self.navigate(q)
             q["code_status"] = self.code_status(q)
+            if proactive:
+                advanced |= await active.advance(self, q)
+            if deferred and not q.get("active", {}).get("trials"):
+                advanced |= await self.checks(q, {"checks": deferred})
             ctx = self.context(q)
             plan = await self.model(q["id"], "plan", f"plan-{n}", ctx)
             reply = object_result(plan)
@@ -1105,7 +1151,7 @@ class Coordinator:
             progress = await self.checks(q, reply) or advanced
             if not progress:
                 progress = await self.navigate(q, fallback=True)
-            if not progress:
+            if not progress and not q.get("active"):
                 progress = await self.experiment(q)
             if (
                 not progress
@@ -1157,6 +1203,8 @@ class Coordinator:
                 if q.get("implementation")
                 else q["criterion"] or "Нужна запись исходной операции"
             )
+        if q.get("active"):
+            q["missing"] = active.missing(q)
         self.c.save(q)
         self.c.event(q["id"], "Частичный результат · " + q["missing"])
 
@@ -1198,6 +1246,7 @@ class Coordinator:
     async def run(self):
         if not self.legacy and self.c.get("instructions") not in {
             PROMPT_REV,
+            EXPERIMENT_REV,
             ROUTING_REV,
             PREVIOUS_REV,
         }:
