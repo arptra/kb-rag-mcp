@@ -1,0 +1,31 @@
+name: Investigator search checks
+on:
+  push:
+    branches: [codex/investigator-search]
+    paths:
+      - 'modules/gigacode-investigator/**'
+      - '.github/workflows/investigator-search.yml'
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: modules/gigacode-investigator
+    env:
+      INVESTIGATE_PIXEL_AGENTS: '0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate modules
+        run: python3 -m compileall -q app tests
+      - name: Test the offline engine
+        run: sh scripts/check.sh
+      - name: Cross-check optional solver
+        run: |
+          python3 -m venv "$RUNNER_TEMP/z3"
+          "$RUNNER_TEMP/z3/bin/python" -m pip install --only-binary=:all: z3-solver==4.13.3.0
+          PYTHON="$RUNNER_TEMP/z3/bin/python" sh scripts/check.sh -p 'test_solver*.py'

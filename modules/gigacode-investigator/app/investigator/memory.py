@@ -5,7 +5,7 @@ import math
 import re
 import sqlite3
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 from .common import ID, clean, digest, dump, read_json, write
 from .roles import MODEL_ROLES
@@ -36,15 +36,58 @@ def features(quote, concepts):
         for value in concepts[:8]:
             if isinstance(value, str) and re.fullmatch(r"[^\W\d_ -][^\W\d_]{2,30}", value.strip()):
                 tags.add(digest(value.lower().strip())[:24])
-    return {"terms": sorted(terms)[:80], "tags": sorted(tags)}
+    # Keep exact code symbols distinct even when their seven-letter prefixes match.
+    symbols = {
+        digest(name.casefold())[:24]
+        for name in re.findall(r"\b[A-Za-z][A-Za-z_]{2,79}\b", quote)
+        if "_" in name or re.search("[a-z][A-Z]", name)
+    }
+    return {"terms": sorted(terms)[:80], "tags": sorted(tags), "symbols": sorted(symbols)[:40]}
 
 
-def similarity(left, right):
+_AXES = ("terms", "tags", "symbols")
+
+
+def similarity(left, right, *, df=None, size=0):
+    """Cosine on binary TF-IDF vectors. Earlier case indexes have no symbol field."""
+
     def overlap(key):
-        a, b = set(left[key]), set(right[key])
-        return len(a & b) / math.sqrt(max(1, len(a) * len(b)))
+        a, b = set(left.get(key, ())), set(right.get(key, ()))
 
-    return max(overlap("terms"), overlap("tags"))
+        def norm2(vector):
+            if not df:
+                return len(vector)
+            return sum((1 + math.log((1 + size) / (1 + df[key, t]))) ** 2 for t in vector)
+
+        return norm2(a & b) / math.sqrt(max(1, norm2(a) * norm2(b)))
+
+    words = overlap("terms")
+    if left.get("tags") and right.get("tags"):
+        tags = overlap("tags")
+        if not words and len(set(left["tags"]) & set(right["tags"])) < 2:
+            tags *= 0.5
+        score = 0.6 * words + 0.4 * tags
+    else:
+        score = words
+    if left.get("symbols") and right.get("symbols"):
+        score = 0.5 * score + 0.5 * overlap("symbols")
+    return score
+
+
+def _candidates(records, query, goal):
+    pool = [record for record in records if not goal or record["goal"] == goal]
+    df = Counter()
+    if query:
+        for record in pool:
+            for key in _AXES:
+                df.update((key, term) for term in set(record["features"].get(key, ())))
+    for record in pool:
+        if query:
+            sim = similarity(query, record["features"], df=df, size=len(pool))
+        else:
+            sim = 1.0
+        if sim >= 0.3:
+            yield sim, record
 
 
 def step_for(intent):
@@ -74,7 +117,7 @@ def valid_hint(text):
         and 3 <= len(text) <= 300
         and clean(text) == text
         and not re.search(
-            r"(?i)https?://|git@|@|[/\\]|[\r\n]|\d{4,}|\b[A-Z]{2,}[-_]?[0-9]+\b|"
+            r"(?i)https?://|git@|@|[/\\]|[\r\n]|\d{4,}|\b[A-Z]+[-_]?[0-9]+\b|"
             r"\b(?:password|secret|token|bearer|ssh|select|insert|delete|update|drop|пароль|токен)\b",
             text,
         )
@@ -91,7 +134,11 @@ def feedback(c, question, text):
         raise ValueError("Нет такого вопроса. Проверьте ID вопроса в отчёте")
     if text == "forget":
         q.pop("feedback", None)
-    elif valid_hint(text):
+    elif valid_hint(text) and not any(
+        q.get(key)
+        and re.search(r"(?<![\w-])" + re.escape(str(q[key])) + r"(?![\w-])", text, re.I)
+        for key in ("operation", "attempt")
+    ):
         q["feedback"] = text
     else:
         raise ValueError(
@@ -102,14 +149,12 @@ def feedback(c, question, text):
 
 
 def recall_hints(records, query, goal):
-    matches = [
-        (similarity(query, r["features"]), r["hint"])
-        for r in records
-        if r["goal"] == goal and valid_hint(r.get("hint"))
-    ]
-    return list(
-        dict.fromkeys(hint for score, hint in sorted(matches, reverse=True) if score >= 0.3)
-    )[:3]
+    return _hints(_candidates(records, query, goal))
+
+
+def _hints(rows):
+    matches = [(score, r["hint"]) for score, r in rows if valid_hint(r.get("hint"))]
+    return list(dict.fromkeys(hint for _, hint in sorted(matches, reverse=True)))[:3]
 
 
 def archive(c):
@@ -201,6 +246,7 @@ def load_experience(home, cfg, current=None):
                     continue
                 fields = [item.get(k) for k in ("steps", "failures", "inconclusive")]
                 fields += [item["features"].get(k) for k in ("terms", "tags")]
+                fields.append(item["features"].get("symbols", []))
                 if (
                     item.get("goal") in {"rule", "incident"}
                     and "method" in item
@@ -216,13 +262,32 @@ def load_experience(home, cfg, current=None):
 
 
 def rank(records, query=None, goal=None):
+    return _rank(_candidates(records, query, goal))
+
+
+def _statistics(rows):
+    """Shrink sparse scores toward a common prior and discount repeated fingerprints."""
+    keys = [tuple(tuple(sorted(row["features"].get(k, ()))) for k in _AXES) for _, row in rows]
+    counts = Counter(keys)
+    total = successful = similarity_sum = 0.0
+    for (sim, row), key in zip(rows, keys):
+        weight = sim**2 * math.log2(1 + counts[key]) / counts[key]
+        total += weight
+        similarity_sum += sim * weight
+        if row["outcome"] in {"rule", "incident", "trace"}:
+            successful += weight
+        elif row["outcome"] == "component":
+            successful += 0.5 * weight
+    # Beta(1,1) mean minus one posterior standard deviation. Ranking heuristic only.
+    mean = (1 + successful) / (2 + total)
+    reliability = mean - math.sqrt(mean * (1 - mean) / (3 + total))
+    return (similarity_sum / total) * reliability, reliability
+
+
+def _rank(matches):
     groups = defaultdict(list)
-    for record in records:
-        if goal and record["goal"] != goal:
-            continue
-        sim = similarity(query, record["features"]) if query else 1.0
-        if sim >= 0.3:
-            groups[(record["goal"], tuple(record["steps"]))].append((sim, record))
+    for sim, record in matches:
+        groups[(record["goal"], tuple(record["steps"]))].append((sim, record))
     ranked = []
     for (goal, steps), rows in groups.items():
         count = len(rows)
@@ -230,8 +295,12 @@ def rank(records, query=None, goal=None):
         local = sum(row["outcome"] == "component" for _, row in rows)
         failed = sorted({step for _, row in rows for step in row["failures"]})
         avg = sum(row["seconds"] for _, row in rows) / count
-        sim = max(value for value, _ in rows)
-        score = sim * (wins + 0.5 * local + 1) / (count + 2)
+        score, reliability = _statistics(rows)
+        best = max(
+            ((sim, r) for sim, r in rows if r["method"] and r["outcome"] != "partial"),
+            key=lambda pair: (pair[1]["outcome"] != "component", pair[0]),
+            default=(0, {}),
+        )[1]
         ranked.append(
             {
                 "goal": goal,
@@ -240,14 +309,8 @@ def rank(records, query=None, goal=None):
                 "inconclusive_steps": sorted(
                     {step for _, row in rows for step in row["inconclusive"]}
                 )[:12],
-                "verified_method": next(
-                    (
-                        row["method"]
-                        for _, row in sorted(rows, key=lambda pair: -pair[0])
-                        if row["method"]
-                    ),
-                    None,
-                ),
+                "verified_method": best.get("method"),
+                "method_scope": best.get("outcome"),
                 "operator_hints": sorted(
                     {row["hint"] for _, row in rows if valid_hint(row.get("hint"))}
                 ),
@@ -256,10 +319,38 @@ def rank(records, query=None, goal=None):
                 "local_only": local,
                 "partial": count - wins - local,
                 "mean_tool_seconds": round(avg, 2),
+                "reliability": round(reliability, 4),
                 "score": round(score, 4),
             }
         )
-    return sorted(ranked, key=lambda row: (-row["score"], row["mean_tool_seconds"]))
+    return sorted(
+        ranked, key=lambda row: (-row["score"], row["mean_tool_seconds"], row["goal"], row["steps"])
+    )
+
+
+def recall(records, query, goal):
+    """Retrieve once, then use maximal marginal relevance for the three model slots."""
+    matches = list(_candidates(records, query, goal))
+    pending = _rank(matches)
+    selected, paths = [], []
+    scale = (pending[0]["score"] if pending else 0) or 1.0
+
+    def utility(row):
+        path = set(row["steps"])
+        overlap = max(
+            (len(path & prior) / max(1, len(path | prior)) for prior in paths),
+            default=0,
+        )
+        return 0.8 * row["score"] / scale - 0.2 * overlap
+
+    while pending and len(selected) < 3:
+        pos = max(range(len(pending)), key=lambda i: utility(pending[i]))
+        chosen = pending.pop(pos)
+        paths.append(set(chosen["steps"]))
+        # Approved hints are sent once through their own bounded field.
+        chosen.pop("operator_hints", None)
+        selected.append(chosen)
+    return selected, _hints(matches)
 
 
 def rebuild(home, cfg, *, missing_only=False):

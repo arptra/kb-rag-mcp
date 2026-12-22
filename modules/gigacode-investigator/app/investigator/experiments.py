@@ -82,7 +82,7 @@ def proposals(reply):
     if not isinstance(options, list):
         return []
     first, rest, seen = [], [], set()
-    for raw in options[:4]:
+    for raw in options:
         if not isinstance(raw, dict) or not isinstance(raw.get("source"), str):
             continue
         if raw.get("action") == "describe":

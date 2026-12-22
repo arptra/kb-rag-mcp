@@ -360,7 +360,7 @@ class Verifier(Coordinator):
         if not isinstance(options, list):
             self.warn(f"{q['id']} · модель не вернула план проверки на этапе {phase}.")
             return False
-        await self.checks(q, {"checks": options[:4]})
+        await self.checks(q, {"checks": options})
         if phase == "challenge":
             # Count tool reads, not the model's assertion that it looked for a counterexample.
             def counter_reads():

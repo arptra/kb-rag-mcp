@@ -158,7 +158,7 @@ def run(job):
     return {
         "text": text[:36000],
         "repositories": candidates,
-        "graph_hits": graph_hits(objects, action["tool"]),
+        "graph_hits": graph_hits(objects, action["tool"], query=str(action.get("arguments", {}))),
         "code_ref": pinned_file(source["server"], action["tool"], action["arguments"], objects),
     }
 

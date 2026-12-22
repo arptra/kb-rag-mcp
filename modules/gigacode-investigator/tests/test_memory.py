@@ -10,11 +10,79 @@ from test_acceptance import ROOT, Harness, call
 sys.path.insert(0, str(ROOT / "app"))
 from investigator.access import ssh_url
 from investigator.database import check_query
-from investigator.memory import features, rank
+from investigator.memory import features, rank, recall, recall_hints
 from investigator.roles import MODEL_ROLES
 
 
 class Experience(unittest.TestCase):
+    @staticmethod
+    def route(quote, step, outcome="incident", tags=None):
+        return dict(
+            features=features(quote, tags or []),
+            goal="incident",
+            steps=[step],
+            failures=[],
+            outcome=outcome,
+            seconds=1,
+            method={"verification": step},
+            inconclusive=[],
+        )
+
+    def test_idf_prefers_rare_match_and_filters_irrelevant_hints(self):
+        rare = self.route("возврат сторно", "ledger")
+        common = dict(self.route("платёж возврат", "generic"), hint="Изучи возвраты")
+        rows = [common] * 12 + [self.route("платёж удержан", "lookup")] * 8 + [rare]
+        query = features("платёж сторно", [])
+        self.assertEqual(rank(rows, query, "incident")[0]["steps"], ["ledger"])
+        self.assertEqual(recall_hints(rows, query, "incident"), [])
+        self.assertEqual(rank([rare], features("премия", []), "incident"), [])
+
+    def test_diverse_recall_deduplicates_hints_and_drops_short_ids(self):
+        base = self.route("пропуск подписки", "handler")
+        hint = "Проверь PaymentHandler через граф"
+        rows = [
+            dict(base, steps=["audit", "graph", "handler"], hint=hint),
+            dict(base, steps=["audit", "graph", "service"], hint=hint),
+            dict(base, steps=["audit", "graph", "source"], hint="Проверь E42"),
+            dict(base, steps=["consumer"], hint="Повтори A7"),
+        ]
+        selected, hints = recall(rows, base["features"], "incident")
+        self.assertEqual(len(selected), 3)
+        self.assertEqual(selected[0]["steps"], rows[0]["steps"])
+        self.assertEqual(selected[1]["steps"], ["consumer"])
+        self.assertEqual(hints, [hint])
+        self.assertNotIn("features", json.dumps(selected))
+        self.assertNotIn("operator_hints", json.dumps(selected))
+        self.assertEqual(recall([], base["features"], "incident"), ([], []))
+
+    def test_single_generic_tag_does_not_transfer_a_method(self):
+        old = self.route("Зачисление", "ledger", tags=["платёж"])
+        query = features("Авторизация", ["платёж"])
+        self.assertEqual(rank([old], query, "incident"), [])
+
+    def test_code_symbol_exact_hash_distinguishes_common_prefix_and_reads_old_index(self):
+        one = self.route("PaymentConsumer", "consumer")
+        two = self.route("PaymentHandler", "handler")
+        self.assertNotIn("PaymentHandler", json.dumps(two["features"]))
+        self.assertNotIn("PaymentConsumer", json.dumps(one["features"]))
+        ranked = rank([one, two], two["features"], "incident")
+        self.assertEqual(ranked[0]["steps"], ["handler"])
+        one["features"].pop("symbols")
+        self.assertTrue(rank([one], two["features"], "incident"))
+
+    def test_duplicate_cases_and_local_only_outcomes(self):
+        base = self.route("Оплата", "audit")
+        replayed = [base] * 16
+        names = ("Оплата", "Возврат", "Сторно", "Заказ", "Лимит", "Баланс")
+        distinct = [self.route(name, "audit") for name in names]
+        self.assertLess(rank(replayed)[0]["score"], rank(distinct)[0]["score"])
+        local = dict(base, outcome="component", method={"verification": "local"})
+        failed = dict(base, outcome="partial", method={"verification": "unused"})
+        self.assertIsNone(rank([failed])[0]["verified_method"])
+        self.assertLess(rank([local])[0]["score"], rank([base])[0]["score"])
+        self.assertEqual(rank([local])[0]["method_scope"], "component")
+        self.assertEqual(rank([failed, local, base])[0]["verified_method"], base["method"])
+
     def test_installed_recall_and_rebuild(self):
         with tempfile.TemporaryDirectory() as tmp:
             h = Harness(Path(tmp))

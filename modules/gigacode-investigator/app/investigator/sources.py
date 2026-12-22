@@ -13,6 +13,7 @@ import urllib.request
 from pathlib import Path
 
 from .access import git_env
+from .code_search import CodeSearch
 from .common import LIMIT, clean, dump, proc
 
 SKIP = {
@@ -315,6 +316,7 @@ def file_action(root, job, sha, timeout):
     else:
         files = text_files(root)
     terms = [v.casefold() for v in re.findall(r"[\w.-]+", job.get("query", ""))][:12]
+    ranking = CodeSearch(job["query"]) if action == "search" and sha else None
     hits = []
     versions = hashlib.sha256()
     for path in files:
@@ -326,6 +328,9 @@ def file_action(root, job, sha, timeout):
         rows = data.decode("utf-8", errors="replace").splitlines()
         rel = path.relative_to(base).as_posix()
         versions.update(rel.encode() + hashlib.sha256(data).digest())
+        if ranking:
+            ranking.add(rel, rows)
+            continue
         for n, line in enumerate(rows, 1):
             if action == "read":
                 include = job["line"] <= n < job["line"] + 40
@@ -340,6 +345,8 @@ def file_action(root, job, sha, timeout):
                 hits.append((score, f"{rel}:{n}: {clean(line[:480])}"))
                 if len(hits) >= 512:
                     hits = sorted(hits, key=lambda x: -x[0])[:40]
+    if ranking:
+        hits = ranking.ranked()
     out = "\n".join(row for _, row in sorted(hits, key=lambda x: -x[0])[:40])
     return response(
         out,

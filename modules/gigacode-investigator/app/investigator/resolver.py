@@ -3,7 +3,7 @@
 import json
 import math
 import re
-from itertools import combinations
+from collections import Counter
 
 from .common import ID, LIMIT, dump
 
@@ -53,8 +53,8 @@ def _field(key):
 
 
 def _forecast(expected):
-    # A single observation must be able to discriminate between *all* predictions.
-    if not isinstance(expected, dict) or not 2 <= len(expected) <= 32:
+    # All predictions must concern the same field. Omitted versions stay unknown.
+    if not isinstance(expected, dict) or len(expected) < 2:
         return None
     fields = set()
     for name, marker in expected.items():
@@ -77,13 +77,31 @@ def _job(probe):
     return None
 
 
-def rank(probes, alive, excluded_sources=()):
-    """Only accept comparable predictions. Keep a contrasting pair for Coordinator.checks."""
-    active = sorted(set(alive))
+def _history(rows):
+    attempts, measured, seconds, channels = Counter(), Counter(), Counter(), set()
+    for row in rows:
+        name = row.get("source")
+        if not name:
+            continue
+        attempts[name] += 1
+        if not row.get("code") and row.get("value") is not None and not row.get("conflict"):
+            # Measure availability, not agreement with a model's forecast.
+            measured[name] += 1
+        channels.add(row.get("channel"))
+        duration = row.get("seconds")
+        if isinstance(duration, (int, float)) and math.isfinite(duration) and duration > 0:
+            seconds[name] += duration
+    return attempts, measured, seconds, channels
+
+
+def rank(probes, alive, excluded_sources=(), *, history=()):
+    """Score distinct observable pairs without enumerating them. Missing forecasts abstain."""
+    active = set(alive)
     if not active or not isinstance(probes, list):
         return []
-    options = []
-    for candidate in probes[:32]:
+    attempts, measured, seconds, channels = _history(history)
+    options, seen = [], set()
+    for candidate in probes:
         if not isinstance(candidate, dict):
             continue
         source, fact, channel = (candidate.get(k) for k in ("source", "fact", "channel"))
@@ -99,19 +117,31 @@ def rank(probes, alive, excluded_sources=()):
         expected = candidate.get("expected")
         field = _forecast(expected)
         job = _job(candidate)
-        if not field or not job or not set(active) <= expected.keys():
+        if not field or not job:
             continue
-        split = [(a, b) for a, b in combinations(active, 2) if expected[a] != expected[b]]
-        if split:
-            pair = split[0]
-        elif len(active) == 1:
-            # Independently test the last explanation against a discarded alternative.
-            other = next((b for b in expected if expected[b] != expected[active[0]]), None)
-            if not other:
-                continue
-            pair = (active[0], other)
-        else:
+        key = (source, dump(job), frozenset(expected.items()))
+        if key in seen:
             continue
+        seen.add(key)
+        covered = [h for h in expected if h in active]
+        if not covered:
+            continue
+        counts = Counter(expected[h] for h in covered)
+        n = len(covered)
+        split = (n * n - sum(count * count for count in counts.values())) // 2
+        if not split and len(active) > 1:
+            continue
+        # Coordinator.checks needs just one contrasting pair. For one survivor,
+        # keep a contrast with a discarded alternative for independent verification.
+        first = covered[0]
+        pool = covered if split else expected
+        other = next((h for h in pool if expected[h] != expected[first]), None)
+        if not other:
+            continue
+        entropy = -sum((v / n) * math.log2(v / n) for v in counts.values())
+        # Uniform Beta prior on read availability and a one-second cost floor.
+        availability = (measured[source] + 1) / (attempts[source] + 2)
+        cost = 1 + seconds[source] / (attempts[source] + 1)
         options.append(
             dict(
                 job,
@@ -121,12 +151,24 @@ def rank(probes, alive, excluded_sources=()):
                 channel=channel,
                 expected=expected,
                 field=field,
-                hypotheses=list(pair),
-                predictions=[expected[h] for h in pair],
-                score=len(split),
+                hypotheses=[first, other],
+                predictions=[expected[first], expected[other]],
+                score=split,
+                coverage=n,
+                entropy=entropy * n / len(active),
+                utility=max(1, split) * availability / cost,
             )
         )
-    return sorted(options, key=lambda option: -option["score"])
+    return sorted(
+        options,
+        key=lambda p: (
+            -p["utility"],
+            -p["score"],
+            -p["entropy"],
+            -p["coverage"],
+            p["channel"] in channels,
+        ),
+    )
 
 
 def _distinct(pairs):
@@ -258,42 +300,87 @@ def identity(receipt, anchor):
     return matches.pop() if len(matches) == 1 else None
 
 
-def observe(receipt, operation, attempt, field):
-    """Never infer a negative from silence."""
-    if not operation or not attempt or not _field(field):
-        return None
-    found = None
+def observations(receipt, operation, attempt, fields):
+    """Read a receipt once. Missing values and contradictory records are distinct."""
+    wanted = {name for name in fields if _field(name)}
+    if not operation or not attempt or not wanted:
+        return {}, set()
+    found, conflicts = {}, set()
     try:
         for pair, row in _events(receipt):
             if pair != (str(operation), str(attempt)):
                 continue
-            value = row.get(field)
-            if isinstance(value, str):
-                if not _text(value, 320) or value.casefold() in _EMPTY:
+            for field in wanted.intersection(row):
+                value = row[field]
+                if isinstance(value, str):
+                    if not _text(value, 320) or value.casefold() in _EMPTY:
+                        continue
+                elif (
+                    type(value) not in (bool, int, float)
+                    or (type(value) is float and not math.isfinite(value))
+                    or (type(value) is int and value.bit_length() > 256)
+                ):
                     continue
-            elif (
-                type(value) not in (bool, int, float)
-                or (type(value) is float and not math.isfinite(value))
-                or (type(value) is int and value.bit_length() > 256)
-            ):
-                continue
-            if found is not None and (type(found) is not type(value) or found != value):
-                return None
-            found = value
+                if field in found and (
+                    type(found[field]) is not type(value) or found[field] != value
+                ):
+                    conflicts.add(field)
+                found[field] = value
     except (ValueError, RecursionError):
+        return {}, set()
+    for field in conflicts:
+        found.pop(field)
+    return found, conflicts
+
+
+def observe(receipt, operation, attempt, field):
+    """Never infer a negative from silence."""
+    if not _field(field):
         return None
-    return found
+    values, _ = observations(receipt, operation, attempt, (field,))
+    return values.get(field)
+
+
+def assess(probe, receipt, operation, attempt, alive):
+    """Preserve omitted versions and reject evidence from a different job or source."""
+    intent = receipt.get("intent", receipt)
+    expected = probe.get("expected")
+    field = _forecast(expected)
+    job = _job(probe)
+    start, end = receipt.get("start"), receipt.get("end")
+    seconds = 0.0
+    if (
+        isinstance(start, (int, float))
+        and isinstance(end, (int, float))
+        and math.isfinite(end - start)
+    ):
+        seconds = max(0.0, end - start)
+    result = dict(
+        supported=[],
+        unknown=[],
+        value=None,
+        conflict=False,
+        seconds=seconds,
+        code=receipt.get("code"),
+    )
+    if (
+        not field
+        or not job
+        or intent.get("source") != probe.get("source")
+        or intent.get("action") != job
+    ):
+        return result
+    values, conflicts = observations(receipt, operation, attempt, (field,))
+    if field in conflicts:
+        result["conflict"] = True
+    if field in values:
+        value = result["value"] = values[field]
+        marker = field + "=" + (value if isinstance(value, str) else dump(value))
+        result["supported"] = [h for h, forecast in expected.items() if forecast == marker]
+        result["unknown"] = [h for h in alive if h not in expected]
+    return result
 
 
 def match(probe, receipt, operation, attempt):
     """Return every matching ID, including ties. Empty means no supported forecast."""
-    intent = receipt.get("intent", receipt)
-    if intent.get("source") != probe.get("source") or intent.get("action") != _job(probe):
-        return []
-    expected = probe.get("expected")
-    field = _forecast(expected)
-    value = observe(receipt, operation, attempt, field)
-    if value is None:
-        return []
-    marker = field + "=" + (value if isinstance(value, str) else dump(value))
-    return [name for name, prediction in expected.items() if prediction == marker]
+    return assess(probe, receipt, operation, attempt, ())["supported"]

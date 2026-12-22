@@ -213,6 +213,15 @@ def config(path=None, repo=None):
     attempts = cfg.setdefault("experiment_passes", 2)
     if type(attempts) is not int or not 0 <= attempts <= 4:
         raise ValueError("experiment_passes должен быть от 0 до 4")
+    if cfg.setdefault("solver_backend", "auto") not in ("auto", "python", "z3"):
+        raise ValueError("solver_backend должен быть auto, python или z3")
+    for key, default, maximum in (
+        ("solver_max_nodes", 65536, 1_000_000),
+        ("solver_timeout_ms", 1500, 60000),
+    ):
+        value = cfg.setdefault(key, default)
+        if type(value) is not int or not 1 <= value <= maximum:
+            raise ValueError(f"{key} должен быть от 1 до {maximum}")
     return cfg
 
 

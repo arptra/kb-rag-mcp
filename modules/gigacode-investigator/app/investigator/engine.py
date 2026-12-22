@@ -7,13 +7,13 @@ import json
 import re
 import time
 
-from . import active, experiments, memory, routing, trial
+from . import active, branches, experiments, memory, routing, search_policy, trial
 from .access import ssh_url
 from .common import digest, dump
 from .discovery import historical, repositories, seed_call
 from .roles import MODEL_ROLES, allowed_check, catalog_for
 from .sources import KB, available_checks, diagnostic_files, snapshot
-from .store import EXPERIMENT_REV, LEGACY_REV, PREVIOUS_REV, PROMPT_REV, ROUTING_REV
+from .store import ACTIVE_REV, EXPERIMENT_REV, LEGACY_REV, PREVIOUS_REV, PROMPT_REV, ROUTING_REV
 
 
 class KeyRequired(Exception):
@@ -58,7 +58,7 @@ class Coordinator:
         self.reasons = {}
         self.legacy = case.get("instructions") == LEGACY_REV
         self.active = (
-            case.get("instructions") == PROMPT_REV
+            case.get("instructions") in (PROMPT_REV, ACTIVE_REV)
             and self.cfg.get("active_experiments", True)
             and self.cfg.get("experiment_passes", 2) > 0
         )
@@ -339,7 +339,7 @@ class Coordinator:
                     and not r["code"]
                 ):
                     try:
-                        hits = routing.graph_hits([json.loads(r["out"])], "code_graph_search")
+                        hits = routing.graph_hits([json.loads(r["out"])], "code_graph_search", query=q.get("quote",""))
                     except ValueError:
                         pass
                 items.append(
@@ -366,10 +366,8 @@ class Coordinator:
 
     def context(self, q):
         evidence = self.evidence(q)
-        initial = [e for e in evidence if e["owner"] == "*"]
-        recent = [e for e in evidence if e["owner"] != "*"]
-        shown = {e["id"] for e in initial[:48] + recent[-10:]}
-        pinned = [e for e in evidence if e["id"] in q.get("pin", []) and e["id"] not in shown]
+        initial, recent, pinned = search_policy.context_window(evidence, q)
+        guards = branches.mine(evidence, q["id"])
         return {
             "question": {
                 k: q[k]
@@ -389,11 +387,15 @@ class Coordinator:
             "ticket_context": self.c.get("ticket_context", "")[:1800],
             "catalog": self.model_catalog(),
             "unavailable": self.reasons,
-            "hypotheses": q["hypotheses"][-16:],
+            "hypotheses": search_policy.diverse(q["hypotheses"], q["quote"], 16),
+            "hypotheses_total": len(q["hypotheses"]),
+            "branches": search_policy.diverse(guards, q["quote"], 16),
+            "branches_total": len(guards),
+            "v1": self.c.get("instructions") == ACTIVE_REV,
             "notes": q["notes"][-4:],
-            "initial": [dict(e, out=e["out"][:650]) for e in initial[:48]],
-            "evidence": recent[-10:],
-            "pinned": pinned[-8:],
+            "initial": initial,
+            "evidence": recent,
+            "pinned": pinned,
             "experience": q.get("experience", []),
             "operator_hints": q.get("hints", []),
             "implementation": q.get("implementation"),
@@ -700,7 +702,7 @@ class Coordinator:
         todo = []
         waiting = None
         options = reply.get("checks", [])
-        for raw in options[: 4 if experiment else 2] if isinstance(options, list) else []:
+        for raw in search_policy.ordered(options, q, prior.values(), self.catalog):
             if len(todo) >= 2 or time.time() >= self.c.deadline:
                 break
             if receipts is None and len(prior) >= self.cfg["checks_per_question"]:
@@ -833,8 +835,9 @@ class Coordinator:
             },
         )
         q["features"] = memory.features(q["quote"], object_result(result).get("concepts"))
-        q["experience"] = memory.rank(self.experience, q["features"], q["goal"])[:3]
-        q["hints"] = memory.recall_hints(self.experience, q["features"], q["goal"])
+        q["experience"], q["hints"] = await asyncio.to_thread(
+            memory.recall, self.experience, q["features"], q["goal"]
+        )
         if q["hints"]:
             self.c.event(q["id"], f"Подсказки оператора из похожих дел · {len(q['hints'])}")
         if q["experience"]:
@@ -943,7 +946,7 @@ class Coordinator:
             owned = [e for e in evidence if e["owner"] == q["id"]]
             if len(owned) >= self.cfg["checks_per_question"] or time.time() >= self.c.deadline:
                 break
-            raw = routing.next_step(
+            raw = active.coverage_read(q, owned) or routing.next_step(
                 self.catalog,
                 self.sources,
                 evidence,
@@ -956,7 +959,7 @@ class Coordinator:
             if step == 0:
                 self.c.event(q["id"], "Проверяю путь от графа к исходникам")
             found = await self.checks(
-                q, {"checks": [dict(raw, artifact="Поиск обработчика по графу и исходникам")]}
+                q, {"checks": [dict(raw, artifact=raw.get("artifact") or "Поиск обработчика по графу и исходникам")]}
             )
             current = [e for e in self.evidence(q) if e["owner"] == q["id"]]
             if len(current) == len(owned):
@@ -1049,6 +1052,9 @@ class Coordinator:
             ctx = self.context(q)
             plan = await self.model(q["id"], "plan", f"plan-{n}", ctx)
             reply = object_result(plan)
+            if proactive and active.extend(self, q, plan["id"], reply.get("extension")):
+                reply.pop("decision", None)
+                advanced = True
             self.pin(q, reply)
             delegates = reply.get("delegate")
             q["delegate"] = (
@@ -1246,6 +1252,7 @@ class Coordinator:
     async def run(self):
         if not self.legacy and self.c.get("instructions") not in {
             PROMPT_REV,
+            ACTIVE_REV,
             EXPERIMENT_REV,
             ROUTING_REV,
             PREVIOUS_REV,

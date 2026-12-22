@@ -4,12 +4,15 @@ import math
 import operator
 import re
 from collections import Counter
-from itertools import product
+from time import monotonic
+
+from . import solver_search
 
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}")
 _ORDER = {"lt": operator.lt, "le": operator.le, "gt": operator.gt, "ge": operator.ge}
 _OPS = {"eq", "ne", "and", "or", "not", *_ORDER}
 _NODES = 256
+_MODEL_UNITS = 16_384
 
 
 def _check(ok, message="Некорректная модель эксперимента"):
@@ -93,23 +96,30 @@ def _prepare(spec):
     constraints = spec.get("constraints", [])
     hypotheses = spec.get("hypotheses")
     normal = spec.get("normal", {})
-    _check(isinstance(domains, dict) and 1 <= len(domains) <= 12)
-    _check(isinstance(constraints, list) and len(constraints) <= 32)
-    _check(isinstance(hypotheses, list) and 2 <= len(hypotheses) <= 12)
+    _check(isinstance(domains, dict) and domains)
+    _check(isinstance(constraints, list))
+    _check(isinstance(hypotheses, list) and len(hypotheses) >= 2)
     _check(isinstance(normal, dict) and normal.keys() <= domains.keys())
+    # Bound the size of the parsed input, independently of the number of
+    # hypotheses and the size of the implicit Cartesian search space.
+    units = _MODEL_UNITS - len(domains) - 3 * len(hypotheses) - len(constraints)
     types = {}
     for name, items in domains.items():
         _name(name)
-        _check(isinstance(items, list) and 1 <= len(items) <= 32)
+        _check(isinstance(items, list) and items)
+        units -= len(items)
+        _check(units >= 0, 'Слишком большая модель эксперимента')
         _check(len({_kind(x) for x in items}) == 1 and len(set(items)) == len(items))
         types[name] = _kind(items[0])
         if name in normal:
             _check(_kind(normal[name]) is types[name] and normal[name] in items)
-    _check(math.prod(map(len, domains.values())) <= 4096, "Больше 4096 комбинаций входов")
-    budget = [_NODES]
 
     def condition(expr):
+        nonlocal units
+        budget = [_NODES]
         kind, read = _compile(expr, types, budget)
+        units -= _NODES - budget[0]
+        _check(units >= 0, 'Слишком большая модель эксперимента')
         _check(kind is bool, "Ожидается логическое условие")
         return read
 
@@ -164,75 +174,107 @@ def predictions(spec, values):
     return _predict(tests, observed)
 
 
-def solve(spec, alive=None, tried=()):
-    """Maximize separated pairs, preferring a shared control and a single changed input."""
+def _score(outcomes, alive):
+    counts = Counter(outcomes[h] for h in alive)
+    return (len(alive) ** 2 - sum(n * n for n in counts.values())) // 2
+
+
+def solve(
+    spec,
+    alive=None,
+    tried=(),
+    diagnostics=None,
+    *,
+    backend="auto",
+    max_nodes=65_536,
+    timeout_ms=1500,
+):
+    """Choose a feasible, discriminating pair. Check diagnostics before inferring exhaustion."""
+    _check(backend in ("auto", "python", "z3"), "Неизвестный решатель")
+    _check(type(max_nodes) is int and 0 < max_nodes <= 1_000_000)
+    _check(type(timeout_ms) is int and 0 < timeout_ms <= 60_000)
+    deadline = monotonic() + timeout_ms / 1000
     types, constraints, tests = _prepare(spec)
-    alive = set(tests) if alive is None else set(alive)
-    _check(alive <= tests.keys(), "Неизвестная гипотеза")
-    if len(alive) < 2:
+    active = set(tests) if alive is None else set(alive)
+    _check(active <= tests.keys(), "Неизвестная гипотеза")
+    info = {} if diagnostics is None else diagnostics
+    info.clear()
+    grid = math.prod(map(len, spec["domains"].values()))
+    info.update(backend="python", explored=0, complete=False, optimal=False, combinations=grid)
+    if len(active) < 2:
+        info.update(complete=True, reason="no_rivals")
         return None
-    names = sorted(types)
-    domains = spec["domains"]
-    normal = spec.get("normal", {})
-    excluded = set()
-    for old in tried:
-        _check(isinstance(old, dict) and old.keys() == types.keys())
-        _check(all(_kind(old[k]) is types[k] for k in names))
-        excluded.add(tuple(old[k] for k in names))
+    old = []
+    for row in tried:
+        _check(isinstance(row, dict) and row.keys() == types.keys())
+        _check(all(_kind(row[k]) is types[k] for k in types))
+        old.append(row)
 
-    scores, controls = {}, {}
-    for row in product(*(domains[k] for k in names)):
-        values = dict(zip(names, row))
-        if not all(allowed(values) for allowed in constraints):
-            continue
-        outcomes = _predict(tests, values)
-        counts = Counter(outcomes[h] for h in alive)
-        # Every pair with distinct markers is counted once.
-        score = (len(alive) ** 2 - sum(n * n for n in counts.values())) // 2
-        if all(values[k] == v for k, v in normal.items()):
-            controls[row] = score
-        if score and row not in excluded:
-            scores[row] = score
-    if not controls:
-        return None
-    if len(controls) == 1:
-        scores.pop(next(iter(controls)), None)
-    if not scores:
-        return None
-
-    def trial(base, case):
-        control, boundary = dict(zip(names, base)), dict(zip(names, case))
+    def checked(pair):
+        # Never treat a backend's output as proof. Validate domains, physical
+        # constraints, control, novelty and predictions using the typed DSL.
+        if pair is None:
+            return None
+        control, boundary = pair
+        for row in pair:
+            if (
+                row.keys() != types.keys()
+                or any(
+                    _kind(row[k]) is not types[k] or row[k] not in spec["domains"][k] for k in types
+                )
+                or not all(test(row) is True for test in constraints)
+            ):
+                return None
+        if (
+            control == boundary
+            or boundary in old
+            or any(control[k] != v for k, v in spec.get("normal", {}).items())
+        ):
+            return None
+        outcomes = _predict(tests, boundary)
+        score = _score(outcomes, active)
+        if not score:
+            return None
         return dict(
             normal=control,
             boundary=boundary,
             control=_predict(tests, control),
-            predictions=_predict(tests, boundary),
-            score=scores[case],
+            predictions=outcomes,
+            score=score,
         )
 
-    # Try neighbours of the best rows instead of comparing every pair of inputs.
-    best = max(scores.values())
-    shared = {row for row, score in controls.items() if not score}
-    fallback = None
-    for row, score in scores.items():
-        if score != best:
-            continue
-        for i, key in enumerate(names):
-            for value in domains[key]:
-                if value != row[i]:
-                    base = row[:i] + (value,) + row[i + 1 :]
-                    if base in (shared or controls):
-                        return trial(base, row)
-        if fallback is None:
-            base = next(c for c in controls if c != row and (not shared or c in shared))
-            fallback = trial(base, row)
-    return fallback
+    if backend == "z3" or (backend == "auto" and grid > 4096):
+        from . import solver_z3
+
+        # Reserve half the remaining time for a native search if the optional
+        # binding is absent, times out, or cannot certify the optimum.
+        attempt = solver_z3.search(spec, active, old, (monotonic() + deadline) / 2)
+        if attempt["reason"] == "unsat":
+            info.update(backend="z3", complete=True, reason="unsat")
+            return None
+        if attempt["reason"] == "optimal":
+            result = checked(attempt["pair"])
+            if result and result["score"] == attempt["score"]:
+                info.update(backend="z3", explored=1, complete=True, optimal=True, reason="optimal")
+                return result
+            attempt["reason"] = "rejected_witness"
+        info["fallback"] = "z3:" + attempt["reason"]
+
+    pair = solver_search.search(spec, constraints, tests, active, old, max_nodes, deadline, info)
+    result = checked(pair)
+    if pair is not None and result is None:
+        info.update(complete=False, reason="rejected_witness")
+    info["optimal"] = info["complete"] and result is not None
+    return result
 
 
 def next_observation(spec, facts, alive, outcome):
     """Which single unknown can separate the most rival predictions for this event?"""
     types, constraints, tests = _prepare(spec)
     candidates = set(alive)
+    _check(candidates <= tests.keys(), "Неизвестная гипотеза")
+    if len(candidates) < 2:
+        return None
     known = {}
     for name, value in facts.items():
         try:
@@ -246,18 +288,29 @@ def next_observation(spec, facts, alive, outcome):
         other = sum(predicted[key] not in (None, outcome) for key in candidates)
         return match * other
 
-    baseline = separated(_predict(tests, known))
+    live = {h: tests[h] for h in candidates}
+    baseline = separated(_predict(live, known))
+    # Score relevant unknowns first, with a bounded observation budget.
+    # A partial domain must not be mistaken for a measured event.
+    refs = Counter(
+        k
+        for h in spec["hypotheses"]
+        if h["id"] in live
+        for k in set(solver_search.references(h["when"]))
+        if k not in known
+    )
+    deadline = monotonic() + 0.15
     best = None
-    for name, domain in spec["domains"].items():
-        if name in known:
-            continue
+    for name in sorted(refs, key=lambda k: (-refs[k], k)):
         scores = []
-        for value in domain:
+        for value in spec["domains"][name]:
+            if monotonic() >= deadline:
+                return best[-1] if best else None
             values = dict(known, **{name: value})
             try:
                 if any(test(values) is False for test in constraints):
                     continue
-                predicted = _predict(tests, values)
+                predicted = _predict(live, values)
             except ValueError:
                 continue
             scores.append(separated(predicted) - baseline)

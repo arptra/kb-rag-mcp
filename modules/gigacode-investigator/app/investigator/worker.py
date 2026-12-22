@@ -32,7 +32,10 @@ def model(cli, role, payload, timeout, legacy=False, previous=False):
         instructions = verification
     elif role == "experiment":
         if payload.get("active_phase"):
-            from .design import INSTRUCTION
+            from .design import INSTRUCTION, V1_INSTRUCTION
+
+            if payload.get("v1"):
+                INSTRUCTION = V1_INSTRUCTION
         else:
             from .experiments import INSTRUCTION
 
@@ -42,9 +45,9 @@ def model(cli, role, payload, timeout, legacy=False, previous=False):
 
         instructions = brief_instructions
     if role in {"plan", "review", "devil"} and payload.get("active"):
-        from .design import GUIDANCE
+        from .design import GUIDANCE, V1_GUIDANCE
 
-        instructions = {role: instructions[role] + GUIDANCE}
+        instructions = {role: instructions[role] + (V1_GUIDANCE if payload.get("v1") else GUIDANCE)}
     prompt = (
         prompts.COMMON
         + "\n"

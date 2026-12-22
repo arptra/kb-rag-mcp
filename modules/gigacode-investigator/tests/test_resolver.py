@@ -1,6 +1,8 @@
+import random
 import sys
 import tempfile
 import unittest
+from itertools import combinations
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 from investigator import sources
 from investigator.common import dump
 from investigator.engine import Coordinator
-from investigator.resolver import identity, match, observe, rank
+from investigator.resolver import assess, identity, match, observations, observe, rank
 
 PROBE = dict(
     fact="Какой статус обработки указан у потребителя для E42, попытки A7?",
@@ -39,6 +41,67 @@ def receipt(out, probe=PROBE, code=0):
 
 
 class Resolver(unittest.TestCase):
+    def test_wide_models_partial_forecasts_and_redundant_queries(self):
+        alive = [f"h{i}" for i in range(6001)]
+        expected = {h: f"ack={str(i % 2 == 0).lower()}" for i, h in enumerate(alive[:-1])}
+        wide = dict(PROBE, expected=expected)
+        narrow = dict(PROBE, expected={"h0": "ack=false", "h1": "ack=true"})
+        top, second = rank([narrow] * 40 + [wide], alive)
+        self.assertEqual(top["score"], 9_000_000)
+        self.assertEqual(top["coverage"], 6000)
+        self.assertEqual(second["score"], 1)
+        result = assess(top, receipt(EVENT), "E42", "A7", alive)
+        self.assertEqual(result["unknown"], ["h6000"])
+        self.assertEqual(result["supported"], alive[1::2])
+        self.assertIs(result["value"], False)
+        self.assertFalse(result["conflict"])
+
+    def test_random_forecasts_agree_with_pairwise_oracle(self):
+        rng = random.Random(349)
+        for _ in range(100):
+            alive = list(map(str, range(rng.randint(2, 52))))
+            expected = {h: "ack=" + str(rng.randrange(4)) for h in alive if rng.random() < 0.8}
+            split = sum(expected[a] != expected[b] for a, b in combinations(expected, 2))
+            ranked = rank([dict(PROBE, expected=expected)], alive)
+            self.assertEqual(ranked[0]["score"] if ranked else 0, split)
+
+    def test_rank_adapts_to_history_and_uses_new_channel_on_ties(self):
+        alive = list(PROBE["expected"])
+        posting = dict(CALL, channel="posting")
+        choices = [PROBE, posting]
+        self.assertEqual(rank(choices, alive)[0]["source"], "reader")
+        for row in (
+            dict(source="reader", code=1),
+            dict(source="reader", value=None),
+            dict(source="reader", value=False, seconds=90),
+            dict(source="other", channel="consumer"),
+        ):
+            self.assertEqual(rank(choices, alive, history=[row])[0]["source"], "ledger")
+        result = assess(PROBE, dict(receipt(EVENT), start=1, end=3.5), "E42", "A7", alive)
+        self.assertEqual(result["seconds"], 2.5)
+        known = dict(result, source="reader")
+        self.assertEqual(rank(choices, alive, history=[known])[0]["source"], "ledger")
+        fast = rank(choices, alive, history=[dict(known, seconds=0)])
+        self.assertEqual(fast[0]["source"], "reader")
+
+    def test_conflicts_are_distinct_from_silence_and_bound_to_job(self):
+        rows = [dict(EVENT, count=0), dict(EVENT, count=0, ack=True)]
+        result = receipt(rows)
+        values, conflicts = observations(result, "E42", "A7", ["ack", "count", "absent"])
+        self.assertEqual(values, {"count": 0})
+        self.assertEqual(conflicts, {"ack"})
+        alive = list(PROBE["expected"])
+        conflict = assess(PROBE, result, "E42", "A7", alive)
+        self.assertTrue(conflict["conflict"])
+        self.assertIsNone(conflict["value"])
+        unrelated = (receipt([]), receipt(rows, CALL), receipt(EVENT, CALL), receipt(rows, code=1))
+        for other in unrelated:
+            missing = assess(PROBE, other, "E42", "A7", alive)
+            self.assertFalse(missing["conflict"])
+            self.assertIsNone(missing["value"])
+            self.assertEqual(missing["supported"], [])
+            self.assertEqual(missing["unknown"], [])
+
     def test_anchor_requires_a_single_record_and_unique_pair(self):
         anchor = "ORD-1943"
         event = dict(EVENT, order_id=anchor)
