@@ -106,7 +106,25 @@ def answer(ctx, instructions):
         return {"sections": [{"question": "Q2", "text": "UNSUPPORTED WRITER CLAIM"}]}
     if os.getenv("SOLVE_SCENARIO"):
         if ctx.get("active_phase"):
-            return design(ctx)
+            reply = design(ctx)
+            if os.getenv("BRANCH_SCENARIO"):
+                model = reply["model"]
+                model.pop("hypotheses")
+                model["normal"]["created"] = "10:01"
+                model["domains"]["created"].append("10:01")
+                model["branch"] = {
+                    "id": ctx["branches"][0]["id"],
+                    "bind": {"event.created": "created", "active_from": "start"},
+                    "then": "applied", "else": "skipped",
+                }
+                for probe in model["probes"]:
+                    probe["expected"] = {"observed_branch": "state=skipped", "rival_branch": "state=applied"}
+            return reply
+        if ctx.get("specialist") == "code" and os.getenv("BRANCH_SCENARIO"):
+            # The valid read is deliberately behind duplicate unusable proposals.
+            return {"checks": [{"source": "service", "action": "read"}] * 5 + [
+                {"source": "service", "action": "read", "path": "subscription.py", "line": 1}
+            ]}
         if ctx.get("specialist") == "logs":
             return plan(ctx)
     if "specialist" in ctx:
@@ -127,6 +145,9 @@ def answer(ctx, instructions):
         result["checks"] = [v for v in result.get("checks", []) if v["action"] != "test"]
         if result.get("decision", {}).get("kind") == "incident":
             result["decision"]["hypothesis_id"] = "creation"
+            if os.getenv("BRANCH_SCENARIO"):
+                result["decision"]["hypothesis_id"] = "observed_branch"
+                result["decision"]["code"]["quote"] = LINE.replace(">=", ">")
             if os.getenv("JSON_HARNESS"):
                 result["decision"].update(
                     quote='"boundary": "skipped"', control='"normal": "applied"'

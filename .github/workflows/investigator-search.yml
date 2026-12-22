@@ -25,6 +25,7 @@ jobs:
       - name: Test the offline engine
         run: sh scripts/check.sh
       - name: Cross-check optional solver
+        if: ${{ !cancelled() }}
         run: |
           python3 -m venv "$RUNNER_TEMP/z3"
           "$RUNNER_TEMP/z3/bin/python" -m pip install --only-binary=:all: z3-solver==4.13.3.0

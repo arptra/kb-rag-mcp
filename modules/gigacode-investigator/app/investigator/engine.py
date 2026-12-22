@@ -688,7 +688,7 @@ class Coordinator:
             fields.update(k for k in ("operation", "attempt", "anchor") if k in d)
         return {key: d[key] for key in fields}
 
-    async def checks(self, q, reply, *, experiment=False, receipts=None):
+    async def checks(self, q, reply, *, batch=2, receipts=None):
         found = False
         for h in reply.get("hypotheses", []) if isinstance(reply.get("hypotheses"), list) else []:
             if isinstance(h, str) and h[:400] not in q["hypotheses"]:
@@ -703,7 +703,7 @@ class Coordinator:
         waiting = None
         options = reply.get("checks", [])
         for raw in search_policy.ordered(options, q, prior.values(), self.catalog):
-            if len(todo) >= 2 or time.time() >= self.c.deadline:
+            if len(todo) >= batch or time.time() >= self.c.deadline:
                 break
             if receipts is None and len(prior) >= self.cfg["checks_per_question"]:
                 q["notes"].append("Исчерпан бюджет инструментальных проверок")
@@ -917,14 +917,12 @@ class Coordinator:
                 self.pin(q, reply)
                 checks = reply.get("checks", [])
                 if isinstance(checks, list):
-                    reply["checks"] = [v for v in checks if allowed_check(role, v, catalog)][
-                        : 1 if role == "speculator" else 2
-                    ]
+                    reply["checks"] = [v for v in checks if allowed_check(role, v, catalog)]
                 if deferred is not None and role == "test_engineer" and isinstance(checks, list):
                     deferred.extend(v for v in reply["checks"] if v.get("action") == "test")
                     reply["checks"] = [v for v in reply["checks"] if v.get("action") != "test"]
                 try:
-                    progress |= await self.checks(q, reply)
+                    progress |= await self.checks(q, reply, batch=1 if role == "speculator" else 2)
                 except KeyRequired as exc:
                     pending = exc
         finally:
@@ -1011,7 +1009,7 @@ class Coordinator:
         reply = object_result(result)
         options = experiments.proposals(reply)
         before = {e["id"] for e in self.evidence(q)}
-        progress = await self.checks(q, {"checks": options}, experiment=True)
+        progress = await self.checks(q, {"checks": options})
         q["experiment_count"] = index + 1
         if not progress and phrase(reply, "missing"):
             q["missing"] = phrase(reply, "missing")

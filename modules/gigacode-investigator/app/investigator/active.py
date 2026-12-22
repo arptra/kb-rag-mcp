@@ -252,7 +252,9 @@ def _validate(model):
 
 def coverage_read(q, owned):
     """Suggest a Git read on a revision for which the harness supplied coverage."""
-    s = q.get("active") or {}
+    s = q.get("active")
+    if not s or not s.get("coverage"):
+        return None
     revisions = {(run["source"],run["sha"]) for run in _current(s) if run.get("code")==0}
     for hit in s.get("coverage", []):
         path, line = hit["path"], hit["line"]
@@ -400,7 +402,10 @@ async def _run(co, q, s):
         if not s.get("pending"):
             s["test"] = dict(test, revision=s["deployed"]) if s.get("deployed") else test
         test = s["test"]
-        if s.get("branch") and (test["source"]!=s["branch"]["source"] or test.get("revision",co.catalog.get(test["source"],{}).get("version"))!=s["branch"]["sha"]):
+        if s.get("branch") and (
+            test.get("source") != s["branch"]["source"]
+            or test.get("revision") != s["branch"]["sha"]
+        ):
             raise ValueError("Нужна проверка условия на SHA исходной операции")
         raw = trial.build(test, solution)
         source = co.sources.get(raw["source"], {})
