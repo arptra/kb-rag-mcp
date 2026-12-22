@@ -56,6 +56,21 @@ class Boundary(unittest.TestCase):
         with self.assertRaises(ValueError):
             branches.apply({"branch":{"id":"invented"}}, [guard])
 
+    def test_minority_prediction_and_unknown_stay_in_the_prompt(self):
+        versions = [{"id": str(i), "description": "dominant explanation"} for i in range(100)]
+        ledger = {
+            "model": {"hypotheses": versions},
+            "alive": [h["id"] for h in versions],
+            "mechanisms": [h["id"] for h in versions],
+            "predictions": {h["id"]: "applied" for h in versions},
+        }
+        ledger["predictions"].update({"2": "skipped", "3": None})
+        visible = active._window(ledger, "dominant explanation")
+        self.assertEqual(len(visible), 24)
+        self.assertTrue({"2", "3"} <= {h["id"] for h in visible})
+        self.assertEqual(len(ledger["alive"]), 100)
+        self.assertIsNone(active.coverage_read({}, []))
+
     def test_old_protocol_can_be_resumed(self):
         self.assertEqual(ACTIVE_REV, "836f49910101e39f")
         self.assertNotEqual(ACTIVE_REV, PROMPT_REV)

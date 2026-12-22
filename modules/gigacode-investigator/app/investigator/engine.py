@@ -922,7 +922,10 @@ class Coordinator:
                     deferred.extend(v for v in reply["checks"] if v.get("action") == "test")
                     reply["checks"] = [v for v in reply["checks"] if v.get("action") != "test"]
                 try:
-                    progress |= await self.checks(q, reply, batch=1 if role == "speculator" else 2)
+                    if role == "speculator":
+                        progress |= await self.checks(q, reply, batch=1)
+                    else:
+                        progress |= await self.checks(q, reply)
                 except KeyRequired as exc:
                     pending = exc
         finally:
@@ -1056,7 +1059,7 @@ class Coordinator:
             self.pin(q, reply)
             delegates = reply.get("delegate")
             q["delegate"] = (
-                [r for r in delegates[:2] if isinstance(r, str)]
+                list(dict.fromkeys(r for r in delegates if isinstance(r, str)))
                 if isinstance(delegates, list)
                 else []
             )

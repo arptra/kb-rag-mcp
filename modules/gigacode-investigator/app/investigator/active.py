@@ -10,13 +10,33 @@ from .common import digest, dump
 from .discovery import words
 
 
+def _window(s, query, limit=24):
+    """Stratify a bounded prompt by predicted outcome before filling it with similar rivals."""
+    alive = set(s["alive"])
+    candidates = [h for h in s["model"]["hypotheses"] if h["id"] in alive]
+    if len(candidates) <= limit:
+        return candidates
+    mechanisms = set(s["mechanisms"])
+    groups = {}
+    for h in candidates:
+        hid = h["id"]
+        key = (s["predictions"][hid], hid in mechanisms)
+        groups.setdefault(key, []).append(h)
+    # Give each competing prediction, including unknown, one slot when possible.
+    leaders = [search_policy.diverse(group, query, 1)[0] for group in groups.values()]
+    if len(leaders) >= limit:
+        return search_policy.diverse(leaders, query, limit)
+    selected = {h["id"] for h in leaders}
+    rest = [h for h in candidates if h["id"] not in selected]
+    return leaders + search_policy.diverse(rest, query, limit - len(leaders))
+
+
 def view(q):
     """Bound model context. Keep complete receipts and the model in the local journal."""
     if not (s := q.get("active")):
         return None
     alive = set(s["alive"])
-    candidates = [h for h in s["model"]["hypotheses"] if h["id"] in alive]
-    visible = search_policy.diverse(candidates, q.get("quote", ""), 24)
+    visible = _window(s, q.get("quote", ""))
     keys = {h["id"] for h in visible}
     return {
         **{k: s[k] for k in ("observed", "unknown", "conflict", "missing")},
@@ -71,7 +91,7 @@ def _bind(q, s, reads):
     anchors = (
         [q["operation"]]
         if q["operation"]
-        else [t for t in re.findall(r"[\w-]{3,}", q["quote"]) if re.search(r"\d", t)][:8]
+        else list(dict.fromkeys(t for t in re.findall(r"[\w-]{3,}", q["quote"]) if re.search(r"\d", t)))
     )
     pairs = {}
     for source, r in reads:
@@ -648,8 +668,11 @@ def narrative(q):
     if not s:
         return []
     lines = []
-    if branch:=s.get("branch"):
-        lines.append(f"Условие для проверки {branch['expression']} · {branch['path']}:{branch['line']} ({branch['evidence']}).")
+    if branch := s.get("branch"):
+        lines.append(
+            f"Строка с проверяемым условием · {branch['path']}:{branch['line']} "
+            f"на SHA {branch['sha']} ({branch['evidence']})."
+        )
     if (search:=s.get("search")) and "backend" in search:
         lines.append(f"Решатель {search['backend']} · сочетаний в модели {search['combinations']} · "+
                      ("полнота поиска подтверждена." if search["complete"] else "поиск неполон, могут оставаться другие входы."))

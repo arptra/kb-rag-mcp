@@ -391,11 +391,14 @@ def next_step(catalog, sources, evidence, q, initial, *, fallback):
         for h in e.get("graph_hits", [])
     ]
     if not reads:
-        probes = symbols[:2] or ([initial] if not graph and initial else [])
+        probes = symbols or ([initial] if not graph and initial else [])
         for term in probes:
+            # New symbols remain eligible even after earlier misses. Once an actual
+            # location appears in the graph, give the targeted read priority.
+            priority = 42 if graph else 105
             for source in catalog:
                 graph_call(
-                    105, source, "code_graph_search", {"query": term}, None, "поиск символа в графе"
+                    priority, source, "code_graph_search", {"query": term}, None, "поиск символа в графе"
                 )
 
     visited = _follow(owned, reads, keywords, offer, fallback)
