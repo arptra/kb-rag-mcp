@@ -105,8 +105,15 @@ def answer(ctx, instructions):
     if "results" in ctx:
         return {"sections": [{"question": "Q2", "text": "UNSUPPORTED WRITER CLAIM"}]}
     if os.getenv("SOLVE_SCENARIO"):
+        if ctx.get("attach_phase") and os.getenv("LATE_TEST_SCENARIO"):
+            test = design(ctx)["model"]["test"]
+            test["revision"] = ctx["test_targets"]["service"]["revision"]
+            return {"extension": {"test": test}}
         if ctx.get("active_phase"):
             reply = design(ctx)
+            if os.getenv("LATE_TEST_SCENARIO"):
+                reply["model"].pop("test")
+                return reply
             if os.getenv("BRANCH_SCENARIO"):
                 model = reply["model"]
                 model.pop("hypotheses")

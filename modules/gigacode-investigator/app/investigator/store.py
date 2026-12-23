@@ -24,7 +24,8 @@ PREVIOUS_REV = digest([VERSION, prompts.COMMON, PREVIOUS_INSTRUCTIONS])[:16]
 ROUTING_REV = digest([VERSION, prompts.COMMON, INSTRUCTIONS])[:16]
 EXPERIMENT_REV = digest([VERSION, prompts.COMMON, INSTRUCTIONS, experiments.INSTRUCTION])[:16]
 ACTIVE_REV = digest([EXPERIMENT_REV, design.V1_INSTRUCTION, design.V1_GUIDANCE])[:16]
-PROMPT_REV = digest([EXPERIMENT_REV, design.INSTRUCTION, design.GUIDANCE])[:16]
+SEARCH_REV = digest([EXPERIMENT_REV, design.INSTRUCTION, design.GUIDANCE])[:16]
+PROMPT_REV = digest([SEARCH_REV, design.ATTACH])[:16]
 MODULE = str(Path(__file__).parent.parent)
 WORKER = "import sys;sys.path.insert(0,sys.argv[1]);from investigator.worker import main;main()"
 

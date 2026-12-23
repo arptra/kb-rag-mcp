@@ -48,14 +48,14 @@
 
 Скрипт сравнивает установку с содержимым переданного модуля. Он работает без скачивания кода и не определяет, какая из двух разных копий новее. Используйте проверенную свежую версию. Старая папка без `update.sh` не подходит.
 
-**Если есть клон GitHub.** В корне клона проверьте ветку командой `git branch --show-current`. Для ветки `codex/investigator-search` с настроенным отслеживанием выполните следующее.
+**Если есть клон GitHub.** В корне клона проверьте ветку командой `git branch --show-current`. Для ветки `codex/native-portal-agents` с настроенным отслеживанием выполните следующее.
 
 ```sh
 git pull --ff-only
 ls modules/gigacode-investigator/update.sh
 ```
 
-**Если на рабочей машине нет GitHub.** Скачайте артефакт **gigacode-investigator** из последнего успешного [прогона GitHub Actions](https://github.com/arptra/kb-rag-mcp/actions?query=branch%3Acodex%2Finvestigator-search). Распакуйте его и перенесите `gigacode-investigator.bundle` или готовую папку из вложенного ZIP на рабочую машину. Архивы в `output/` относятся к предыдущей сборке. Из папки с файлом разверните исходники в свободный каталог.
+**Если на рабочей машине нет GitHub.** Перенесите [gigacode-investigator.zip](https://github.com/arptra/kb-rag-mcp/raw/refs/heads/codex/native-portal-agents/output/gigacode-investigator.zip) или [gigacode-investigator.bundle](https://github.com/arptra/kb-rag-mcp/raw/refs/heads/codex/native-portal-agents/output/gigacode-investigator.bundle). Распакуйте ZIP в новую папку. Для bundle используйте команду ниже из каталога с файлом.
 
 ```sh
 git clone ./gigacode-investigator.bundle gigacode-investigator-new

@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import memory
 from .access import WAITING, key_path, ssh_url
-from .common import CASE_HOME, ID, clean, cli_info, config, dump, write
+from .common import CASE_HOME, ID, clean, cli_info, config, dump, proc, write
 from .engine import Coordinator
 from .pixel_agents import PixelAgents
 from .progress import INTERVAL, RUNNING, heartbeat, show, snapshot
@@ -303,9 +303,69 @@ def launch_background(c, lock):
     print(f"Ход расследования: investigate status {c.path.name} --watch", flush=True)
 
 
+def _solver_probe():
+    """Exercise the actual binding. A successful Python fallback is not a Z3 success."""
+    from .solver import solve
+
+    model = {
+        "domains": {"x": [False, True]},
+        "normal": {"x": False},
+        "hypotheses": [
+            {"id": name, "description": name, "when": test, "then": "yes", "else": "no"}
+            for name, test in (("toggle", "$x"), ("never", False))
+        ],
+    }
+    info = {}
+    case = solve(model, diagnostics=info, backend="z3", timeout_ms=1000, max_nodes=16)
+    if not case or case["predictions"] != {"toggle": "yes", "never": "no"}:
+        return "failed"
+    return info.get("fallback", info["backend"])
+
+
+def _solver_status(cfg):
+    mode = cfg["solver_backend"]
+    print(
+        f"Решатель · {mode} · {cfg['solver_timeout_ms']} мс на поиск · "
+        f"до {cfg['solver_max_nodes']} узлов Python · {sys.executable}"
+    )
+    if not cfg["active_experiments"] or not cfg["experiment_passes"]:
+        print("Автоматические эксперименты отключены. Решатель не используется.")
+        return
+    if mode == "python":
+        print("Используется Python. Проверка z3-solver не требуется.")
+        return
+    if mode == "auto":
+        print("До 4096 сочетаний включительно используется Python. Выше порога проверяется Z3.")
+    # A broken native library can abort or hang on import. Probe in the same interpreter
+    # and module path as the CLI, including an installation packaged as a zipapp.
+    command = (
+        "import sys; sys.path.insert(0,sys.argv[1]); "
+        "from investigator.cli import _solver_probe; print(_solver_probe())"
+    )
+    try:
+        code, out, _ = proc([sys.executable, "-B", "-P", "-c", command, MODULE], None, timeout=3)
+    except OSError:
+        code, out = 1, ""
+    status = out.strip()
+    if not code and status == "z3":
+        print("z3-solver доступен · тест Z3 пройден. Резервный решатель Python не понадобился.")
+        return
+    if code == 124 or status == "z3:timeout":
+        print("Проверка z3-solver превысила бюджет времени.")
+    elif not code and status == "z3:unavailable":
+        print("z3-solver недоступен в этом интерпретаторе.")
+    else:
+        print("Проверка z3-solver не пройдена.")
+    if not code and status.startswith("z3:"):
+        print("Использован резервный решатель Python · тест пройден.")
+    else:
+        print("Если Z3 не запускается, задайте solver_backend=python.")
+
+
 def doctor(cfg, smoke, key):
     info = cli_info(cfg)
     print("CLI:", dump(info))
+    _solver_status(cfg)
     for name, s in cfg["sources"].items():
         if s["kind"] == "git" and (address := ssh_url(s["url"], cfg.get("ssh_base"))):
             if not key:

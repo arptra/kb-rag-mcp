@@ -31,7 +31,9 @@ def model(cli, role, payload, timeout, legacy=False, previous=False):
 
         instructions = verification
     elif role == "experiment":
-        if payload.get("active_phase"):
+        if payload.get("attach_phase"):
+            from .design import ATTACH as INSTRUCTION
+        elif payload.get("active_phase"):
             from .design import INSTRUCTION, V1_INSTRUCTION
 
             if payload.get("v1"):

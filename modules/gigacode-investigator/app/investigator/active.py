@@ -163,12 +163,15 @@ def _observe(co, q, s):
         and isinstance(value := values.get("sha"), str)
         and trial.SHA.fullmatch(value)
     }
+    previous_sha = s.get("deployed")
     if len(shas) > 1 or any(
         "sha" in disputed for name, _, _, disputed in records if name in primary
     ):
         conflicts.append("sha")
     elif shas:
         s["deployed"] = shas.pop()
+        if s["deployed"] != previous_sha and not s.get("pending"):
+            s.pop("test_stop", None)
     if s["trials"]:
         s["coverage"] = search_policy.ochiai(_current(s))
 
@@ -317,6 +320,42 @@ def _validate(model):
         raise ValueError("Нужен исполнимый тест или прогноз для первичной записи")
 
 
+def revision_read(q, owned):
+    """Re-open the handler on the recorded build if the audit arrived after checkout."""
+    s = q.get("active") or {}
+    sha = s.get("deployed")
+    if not sha or "sha" in s.get("disputed_fields", []):
+        return None
+    binding = s.get("branch") or s.get("model", {}).get("test", {})
+    reads = [r for r in owned if r.get("git") and r["action"].get("action") == "read"]
+    for row in reversed(reads):
+        job = row["action"]
+        if row.get("code") or row["version"] == sha:
+            continue
+        if binding and (
+            binding.get("source") != row["source"]
+            or binding.get("path", job["path"]) != job["path"]
+        ):
+            continue
+        if any(
+            r["source"] == row["source"]
+            and r["action"].get("path") == job["path"]
+            and r["action"].get("line") == job.get("line")
+            and sha in (r.get("version"), r.get("source_version"))
+            for r in reads
+        ):
+            continue
+        return dict(
+            source=row["source"],
+            action="read",
+            path=job["path"],
+            line=job.get("line", 1),
+            revision=sha,
+            artifact="Чтение обработчика на SHA из истории исходной попытки",
+        )
+    return None
+
+
 def coverage_read(q, owned):
     """Suggest a Git read on a revision for which the harness supplied coverage."""
     s = q.get("active")
@@ -359,6 +398,32 @@ def coverage_read(q, owned):
     return None
 
 
+def _targets(co, q, s):
+    """Test contracts must be backed by a checkout and a read belonging to this question."""
+    if "sha" in s["disputed_fields"]:
+        return {}
+    targets = {}
+    for row in co.evidence(q):
+        if (
+            row["owner"] != q["id"]
+            or not row.get("git")
+            or row["code"]
+            or row["action"]["action"] != "read"
+            or not row.get("out")
+        ):
+            continue
+        source = row["source"]
+        entry = co.catalog.get(source, {})
+        sha = s.get("deployed") or entry.get("version")
+        if not entry.get("checks") or not sha or sha != row["version"]:
+            continue
+        branch = s.get("branch")
+        if branch and (branch["source"] != source or branch["sha"] != sha):
+            continue
+        targets[source] = dict(revision=sha, checks=entry["checks"])
+    return targets
+
+
 def extend(co, q, receipt_id, extra):
     """Append falsifiable alternatives. Do not retrospectively predict earlier outcomes."""
     s = q.get("active")
@@ -372,10 +437,10 @@ def extend(co, q, receipt_id, extra):
     try:
         if (
             not isinstance(extra, dict)
-            or set(extra) - {"hypotheses", "probes"}
-            or any(not isinstance(items, list) for items in extra.values())
+            or set(extra) - {"hypotheses", "probes", "test"}
+            or any(not isinstance(extra.get(key, []), list) for key in ("hypotheses", "probes"))
         ):
-            raise ValueError("В extension разрешены только списки hypotheses и probes")
+            raise ValueError("В extension разрешены hypotheses, probes и test")
         old = s["model"]
         added = extra.get("hypotheses", [])
         model = dict(
@@ -383,6 +448,20 @@ def extend(co, q, receipt_id, extra):
             hypotheses=old["hypotheses"] + added,
             probes=old.get("probes", []) + extra.get("probes", []),
         )
+        if "test" in extra:
+            test = extra["test"]
+            if not isinstance(test, dict) or not isinstance(test.get("source"), str):
+                raise ValueError("Нужна проверка прочитанного обработчика")
+            target = _targets(co, q, s).get(test["source"])
+            if (
+                not target
+                or test.get("check") not in target["checks"]
+                or test.get("revision") != target["revision"]
+            ):
+                raise ValueError("Нужна разрешённая проверка на прочитанной ревизии")
+            if any(run["supported"] for run in _current(s)) or old.get("test") == test:
+                raise ValueError("Повтор или замена уже подтверждённого эксперимента")
+            model["test"] = test
         _validate(model)
         seen = set()
         for i, h in enumerate(model["hypotheses"]):
@@ -405,7 +484,7 @@ def extend(co, q, receipt_id, extra):
             unique.setdefault(key, p)
         model["probes"] = list(unique.values())
         count = len(model["probes"]) - len(old.get("probes", []))
-        if not added and count <= 0:
+        if not added and count <= 0 and "test" not in extra:
             return False
     except (ValueError, RecursionError) as exc:
         q["notes"].append("Расширение отклонено · " + str(exc)[:220])
@@ -414,7 +493,12 @@ def extend(co, q, receipt_id, extra):
     s.setdefault("extensions", []).append(
         dict(id=receipt_id, hypotheses=[h["id"] for h in added], probes=count)
     )
-    if added:
+    if "test" in extra:
+        s["extensions"][-1]["test"] = extra["test"]
+        co.c.event(
+            q["id"], f"Подключаю проверку {test['source']} · {test['check']} · {test['revision']}"
+        )
+    if added or "test" in extra:
         s.pop("test_stop", None)
     _observe(co, q, s)
     _resolve(s)
@@ -479,13 +563,71 @@ async def _design(co, q):
     )
 
 
+async def _attach(co, q, s):
+    """Revisit a history-only design once a verified Git test becomes available."""
+    from .store import PROMPT_REV
+
+    if s.get("pending") or co.c.get("instructions") != PROMPT_REV or not _room(co, q):
+        return False
+    test = s["model"].get("test")
+    branch = s.get("branch")
+    if branch and s.get("deployed") and s["deployed"] != branch["sha"]:
+        # A guard read on HEAD cannot be cited as if it came from the incident build.
+        matches = [
+            b
+            for b in branches.mine(co.evidence(q), q["id"])
+            if b["sha"] == s["deployed"]
+            and b["source"] == branch["source"]
+            and b["path"] == branch["path"]
+            and b["when"] == branch["when"]
+        ]
+        if len(matches) != 1:
+            return False
+        s.setdefault("previous_branches", []).append(branch)
+        s["branch"] = matches[0]
+        s.pop("test_stop", None)
+        co.pin(q, {"pin": [matches[0]["evidence"]]})
+        co.c.event(q["id"], "Условие проверено повторно на SHA исходной попытки")
+    if any(t["supported"] for t in _current(s)):
+        return False
+    if test and not s.get("test_stop"):
+        return False
+    targets = _targets(co, q, s)
+    if not targets:
+        return False
+    signature = digest(targets)
+    previous = s.setdefault("attachment_attempts", {})
+    if signature in previous or len(previous) >= co.cfg.get("experiment_passes", 2):
+        return False
+    co.c.event(q["id"], "После чтения кода ищу тест для уже записанных версий")
+    result = await co.model(
+        q["id"],
+        "experiment",
+        "attach-" + signature,
+        dict(co.context(q), attach_phase=True, specialist="experiment", test_targets=targets),
+    )
+    previous[signature] = result["id"]
+    if result["code"]:
+        q["notes"].append(result["error"])
+        return False
+    try:
+        reply = json.loads(result["out"])
+    except (ValueError, RecursionError):
+        return False
+    extension = reply.get("extension") if isinstance(reply, dict) else None
+    if not isinstance(extension, dict) or set(extension) != {"test"}:
+        return False
+    return extend(co, q, result["id"], extension)
+
+
 async def _run(co, q, s):
     test = s["model"].get("test")
     runs = _current(s)
     if (
         not test
         or s.get("test_stop")
-        or sum(not t["supported"] for t in s["trials"]) >= co.cfg.get("experiment_passes", 2)
+        or "sha" in s["disputed_fields"]
+        or sum(not t["supported"] for t in runs) >= co.cfg.get("experiment_passes", 2)
     ):
         return False
     # Ask for a fresh test if the deployed revision was only found later.
@@ -618,8 +760,14 @@ def _options(co, q, s):
     excluded = {name for name, source in co.sources.items() if _origin(source) in used}
     declared = list(s["model"]["probes"])
     outcome = s["model"].get("outcome_field")
-    if outcome and all(s["predictions"].values()):
-        expected = {hid: outcome + "=" + marker for hid, marker in s["predictions"].items()}
+    # A missing input abstains for that hypothesis only. Still test any known
+    # contrasting pair. Keep explicit probes when no machine split is known.
+    expected = {
+        hid: f"{outcome}={marker}"
+        for hid, marker in s["predictions"].items()
+        if outcome and marker is not None
+    }
+    if outcome and (len(set(expected.values())) > 1 or len(expected) == len(s["predictions"])):
         declared = [dict(p, expected=expected) if p["field"] == outcome else p for p in declared]
         for channel in sorted(resolver.CHANNELS):
             for read in _automatic_reads(co, q, channel):
@@ -645,20 +793,64 @@ def _options(co, q, s):
                     dict(read, fact=p["fact"], channel=p["channel"], expected=p["expected"])
                 )
     candidates = resolver.rank(expanded, s["alive"], excluded, history=s["probes"])
+    # An alias may rank ahead of the name used by a previous lookup. Prefer
+    # the original name so the coordinator checks the existing receipt first.
+    prior = {}
+    if candidates:
+        for row in co.c.rows(q["id"]):
+            if row["q"] != q["id"] or row["kind"] not in {"lookup", "call"} or not row["result"]:
+                continue
+            intent = json.loads(row["intent"])
+            source = intent["source"]
+            prior.setdefault((_origin(co.sources[source]), dump(intent["action"])), source)
     for p in candidates:
         try:
             name, job, *_ = co.normalize(p)
         except ValueError:
             continue
-        key = digest([name, job, p["field"]])
-        if key in s["skipped"] or any(v["key"] == key for v in s["probes"]):
+        # Aliases of the same endpoint cannot supply a fresh copy of the same
+        # measurement. Keep accepting the old name-based keys on resume.
+        origin = _origin(co.sources[name])
+        if prior.get((origin, dump(job)), name) != name:
+            continue
+        key = digest([origin, job, p["field"]])
+        keys = {key, digest([name, job, p["field"]])}
+        if keys.intersection(s["skipped"]) or any(v["key"] in keys for v in s["probes"]):
             continue
         if not co.history(name, job):
             continue
         args = job.get("query") or list(job.get("arguments", {}).values())
         if not re.search(r"(?<![\w-])" + re.escape(q["operation"]) + r"(?![\w-])", dump(args)):
             continue
+        # The coordinator caches by source, job and version, independent of
+        # forecasts. Bind every forecast, including those outside the wire pair.
+        p["artifact"] = "Независимый прогноз · " + digest(
+            [q["operation"], q["attempt"], p["field"], p["expected"]]
+        )
         yield key, p
+
+
+def _bound_probe(co, q, p, receipt):
+    """A previously observed value cannot retroactively confirm a new prediction."""
+    intent = receipt.get("intent")
+    if not intent:
+        row = next((r for r in co.c.rows(q["id"]) if r["id"] == receipt["id"]), None)
+        if not row:
+            return None
+        intent = json.loads(row["intent"])
+    if not isinstance(intent, dict) or intent.get("artifact") != p["artifact"]:
+        return None
+    # The representative pair may change order after reloading sorted JSON.
+    pair = intent.get("hypotheses", [])
+    if (
+        not isinstance(pair, list)
+        or len(pair) != 2
+        or any(not isinstance(h, str) or h not in p["expected"] for h in pair)
+        or p["expected"][pair[0]] == p["expected"][pair[1]]
+        or intent.get("predictions") != [p["expected"][h] for h in pair]
+    ):
+        return None
+    return dict(receipt, intent=intent)
 
 
 async def _probe(co, q, s):
@@ -673,7 +865,14 @@ async def _probe(co, q, s):
         if not receipts:
             s["skipped"].append(key)
             continue
-        r = receipts[0]
+        r = _bound_probe(co, q, p, receipts[0])
+        if not r:
+            s["skipped"].append(key)
+            co.c.event(
+                q["id"],
+                f"Прежнее чтение {receipts[0]['id']} без этого прогноза · ищу другой источник",
+            )
+            continue
         assessment = resolver.assess(p, r, q["operation"], q["attempt"], s["predictions"])
         if any(v["id"] == r["id"] and v["field"] == p["field"] for v in s["probes"]):
             s["skipped"].append(key)
@@ -711,6 +910,7 @@ async def _probe(co, q, s):
 
 
 async def advance(co, q):
+    had_model = bool(q.get("active"))
     if not q.get("active") and not _room(co, q):
         return False
     if not q.get("active"):
@@ -720,10 +920,10 @@ async def advance(co, q):
         return False
     _observe(co, q, s)
     _resolve(s)
-    progress = False
+    progress = await _attach(co, q, s) if had_model else False
     slots = co.cfg["checks_per_question"] - sum(e["owner"] == q["id"] for e in co.evidence(q))
     if slots == 1 and not s.get("pending") and s.get("trials") and _room(co, q):
-        progress = await _probe(co, q, s)
+        progress |= await _probe(co, q, s)
     if _room(co, q) or s.get("pending"):
         progress |= await _run(co, q, s)
     if _room(co, q):
@@ -756,6 +956,8 @@ def check_history(co, q, receipt, sha, decision):
     s = q["active"]
     operation, attempt = q["operation"], q["attempt"]
     source = receipt["intent"]["source"]
+    if s.get("branch") and s["branch"]["sha"] != sha:
+        raise ValueError("Условие ещё не проверено на SHA исходной попытки")
     if not operation or not attempt or resolver.observe(receipt, operation, attempt, "sha") != sha:
         raise ValueError("Нужен явный SHA в записи исходной операции и попытки")
     witnesses = [p for p in s["probes"] if decision["hypothesis_id"] in p["supported"]]

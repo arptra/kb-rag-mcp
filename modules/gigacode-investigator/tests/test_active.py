@@ -71,6 +71,22 @@ class ActiveCases(unittest.TestCase):
         self.assertEqual(call([*h.base_cmd, "resume", h.case.name]).returncode, 0)
         self.assertEqual(len(phases), len(h.journal()))
 
+    def test_test_contract_is_added_after_a_history_only_model(self):
+        self.peer.write_text("op=E42 attempt=A7 state=skipped\n")
+        with patch.dict(os.environ, LATE_TEST_SCENARIO="true"):
+            output = self.h.run()
+        q = self.h.status()["questions"][0]
+        self.assertEqual(q["status"], "установлен", output)
+        ledger = q["active"]
+        phases = [row["kind"] for row, _ in self.h.journal()]
+        self.assertLess(phases.index("experiment"), phases.index("read"))
+        self.assertLess(phases.index("read"), phases.index("test"))
+        self.assertEqual(phases.count("test"), 1)
+        self.assertEqual(len(ledger["probes"]), 1)
+        self.assertEqual(ledger["extensions"][0]["test"]["revision"], self.h.sha)
+        self.assertEqual(ledger["trials"][0]["supported"], ["creation"])
+        self.assertEqual(ledger["alive"], ["creation"])
+
     def test_condition_from_checkout_generates_equality_case(self):
         repo = self.base / "original"
         code = repo / "subscription.py"

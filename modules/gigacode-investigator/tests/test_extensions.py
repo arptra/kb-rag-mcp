@@ -133,6 +133,37 @@ class Extensions(unittest.TestCase):
                 self.assertFalse(accepted)
                 self.assertEqual(self.q["active"]["model"], before)
 
+    def test_late_attachment_requires_approved_check_and_matching_read(self):
+        state = self.q["active"]
+        state["trials"] = []
+        state["deployed"] = SHA
+        self.co.catalog = {"service": dict(version=SHA, checks=["fixture"])}
+        read = dict(
+            owner="Q1",
+            git=True,
+            code=0,
+            source="service",
+            version=SHA,
+            action=dict(action="read", path="Gate.java", line=3),
+            out="Gate.java:5: if (age >= 1) {",
+        )
+        self.co.evidence.return_value = [read]
+        test = dict(source="service", revision=SHA, check="fixture")
+        for invalid in [
+            dict(test, source="another"),
+            dict(test, revision="b" * 40),
+            dict(test, check="other"),
+        ]:
+            self.assertFalse(active.extend(self.co, self.q, "bad", {"test": invalid}))
+        self.assertNotIn("test", state["model"])
+        old = dict(read, version="b" * 40)
+        self.co.evidence.return_value = [old]
+        self.assertFalse(active.extend(self.co, self.q, "stale", {"test": test}))
+        self.assertEqual(active.revision_read(self.q, [old])["revision"], SHA)
+        self.assertIsNone(active.revision_read(self.q, [old, read]))
+        state["disputed_fields"] = ["sha"]
+        self.assertIsNone(active.revision_read(self.q, [old]))
+
     def test_uncovered_hypothesis_needs_a_new_independent_prediction(self):
         state = self.q["active"]
         state["probes"] = [proof("consumer_state")]

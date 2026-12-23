@@ -1,10 +1,11 @@
 name: Investigator search checks
 on:
   push:
-    branches: [codex/investigator-search]
+    branches: [codex/investigator-search, codex/native-portal-agents]
     paths:
       - 'modules/gigacode-investigator/**'
       - '.github/workflows/investigator-search.yml'
+      - 'output/gigacode-investigator.*'
 permissions:
   contents: read
 jobs:
@@ -52,6 +53,16 @@ jobs:
           work="$RUNNER_TEMP/module"
           dist="$RUNNER_TEMP/dist"
           mkdir "$dist"
+          if [ "$GITHUB_REF_NAME" = "codex/native-portal-agents" ]; then
+            git clone -q output/gigacode-investigator.bundle "$RUNNER_TEMP/published"
+            test "$(git -C "$RUNNER_TEMP/published" rev-parse 'HEAD^{tree}')" = "$(git rev-parse "HEAD:$module")"
+            unzip -q output/gigacode-investigator.zip -d "$RUNNER_TEMP/unpacked"
+            diff -qr --exclude=.git "$RUNNER_TEMP/published" "$RUNNER_TEMP/unpacked/gigacode-investigator"
+            cp output/gigacode-investigator.{bundle,zip} "$dist/"
+            cd "$dist"
+            sha256sum gigacode-investigator.* > SHA256SUMS
+            exit 0
+          fi
           git clone -q --no-checkout output/gigacode-investigator.bundle "$work"
           git archive "HEAD:$module" | tar -xf - -C "$work"
           git -C "$work" add --force --all .
@@ -84,6 +95,6 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/quality"
           "$RUNNER_TEMP/quality/bin/python" -m pip install --only-binary=:all: ruff==0.11.12
           ruff="$RUNNER_TEMP/quality/bin/ruff"
-          files="app/investigator/active.py app/investigator/branches.py app/investigator/code_search.py app/investigator/common.py app/investigator/design.py app/investigator/engine.py app/investigator/experiments.py app/investigator/mcp_query.py app/investigator/memory.py app/investigator/resolver.py app/investigator/routing.py app/investigator/search_policy.py app/investigator/solver.py app/investigator/solver_search.py app/investigator/solver_z3.py app/investigator/sources.py app/investigator/store.py app/investigator/verify.py app/investigator/worker.py tests/scenario_cli.py tests/test_active.py tests/test_branches.py tests/test_code_search.py tests/test_extensions.py tests/test_memory.py tests/test_resolver.py tests/test_search_policy.py tests/test_solver.py"
+          files="app/investigator/cli.py tests/test_solver_doctor.py tests/test_probe_integrity.py app/investigator/active.py app/investigator/branches.py app/investigator/code_search.py app/investigator/common.py app/investigator/design.py app/investigator/engine.py app/investigator/experiments.py app/investigator/mcp_query.py app/investigator/memory.py app/investigator/resolver.py app/investigator/routing.py app/investigator/search_policy.py app/investigator/solver.py app/investigator/solver_search.py app/investigator/solver_z3.py app/investigator/sources.py app/investigator/store.py app/investigator/verify.py app/investigator/worker.py tests/scenario_cli.py tests/test_active.py tests/test_branches.py tests/test_code_search.py tests/test_extensions.py tests/test_memory.py tests/test_resolver.py tests/test_search_policy.py tests/test_solver.py"
           "$ruff" check --select E4,E7,E9,F,I $files
           "$ruff" format --check --line-length 100 $files

@@ -13,7 +13,15 @@ from .common import digest, dump
 from .discovery import historical, repositories, seed_call
 from .roles import MODEL_ROLES, allowed_check, catalog_for
 from .sources import KB, available_checks, diagnostic_files, snapshot
-from .store import ACTIVE_REV, EXPERIMENT_REV, LEGACY_REV, PREVIOUS_REV, PROMPT_REV, ROUTING_REV
+from .store import (
+    ACTIVE_REV,
+    EXPERIMENT_REV,
+    LEGACY_REV,
+    PREVIOUS_REV,
+    PROMPT_REV,
+    ROUTING_REV,
+    SEARCH_REV,
+)
 
 
 class KeyRequired(Exception):
@@ -58,7 +66,7 @@ class Coordinator:
         self.reasons = {}
         self.legacy = case.get("instructions") == LEGACY_REV
         self.active = (
-            case.get("instructions") in (PROMPT_REV, ACTIVE_REV)
+            case.get("instructions") in (PROMPT_REV, SEARCH_REV, ACTIVE_REV)
             and self.cfg.get("active_experiments", True)
             and self.cfg.get("experiment_passes", 2) > 0
         )
@@ -949,13 +957,17 @@ class Coordinator:
             owned = [e for e in evidence if e["owner"] == q["id"]]
             if len(owned) >= self.cfg["checks_per_question"] or time.time() >= self.c.deadline:
                 break
-            raw = active.coverage_read(q, owned) or routing.next_step(
-                self.catalog,
-                self.sources,
-                evidence,
-                q,
-                self.c.get("initial_query"),
-                fallback=fallback,
+            raw = (
+                active.revision_read(q, owned)
+                or active.coverage_read(q, owned)
+                or routing.next_step(
+                    self.catalog,
+                    self.sources,
+                    evidence,
+                    q,
+                    self.c.get("initial_query"),
+                    fallback=fallback,
+                )
             )
             if not raw:
                 break
@@ -1264,6 +1276,7 @@ class Coordinator:
     async def run(self):
         if not self.legacy and self.c.get("instructions") not in {
             PROMPT_REV,
+            SEARCH_REV,
             ACTIVE_REV,
             EXPERIMENT_REV,
             ROUTING_REV,
