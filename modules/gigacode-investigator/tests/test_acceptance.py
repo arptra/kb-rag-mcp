@@ -67,6 +67,7 @@ class Harness:
         cli.chmod(0o755)
         self.cfg = path / "config.json"
         cfg = {
+            "data_mode": "test",  # The fixture and its history live on the same stand.
             "workers": workers,
             "timeout": 1 if slow else 8,
             "rounds": 5,
@@ -226,16 +227,31 @@ class Cases(unittest.TestCase):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         ) as child:
-            until = time.monotonic() + 20
-            while not marker.exists() and time.monotonic() < until and child.poll() is None:
-                time.sleep(0.025)
-            self.assertTrue(marker.exists())
-            conflict = call([*h.base_cmd, "resume", h.case.name])
-            self.assertNotEqual(conflict.returncode, 0)
-            self.assertIn("уже работает", conflict.stderr)
-            before = [r["id"] for row, r in h.journal() if row["kind"] == "test"]
-            os.kill(child.pid, signal.SIGKILL)
-            child.wait()
+            # This tests the recovery point, not the speed of the entire investigation.
+            # Keep the 20 s stall check. Only a new completed receipt advances it.
+            end = time.monotonic() + 90
+            stalled = time.monotonic() + 20
+            received = 0
+            try:
+                while not marker.exists() and child.poll() is None:
+                    now = time.monotonic()
+                    count = sum(1 for _ in h.home.glob("*/evidence/*.json"))
+                    if count > received:
+                        received, stalled = count, now + 20
+                    if now >= min(stalled, end):
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(marker.exists(), f"Review not reached after {received} receipts")
+                # Hold the test coordinator at the actual checkpoint. Starting another
+                # interpreter must not race the scenario model's one-second pause.
+                child.send_signal(signal.SIGSTOP)
+                conflict = call([*h.base_cmd, "resume", h.case.name])
+                self.assertNotEqual(conflict.returncode, 0)
+                self.assertIn("уже работает", conflict.stderr)
+                before = [r["id"] for row, r in h.journal() if row["kind"] == "test"]
+            finally:
+                child.kill()
+                child.wait()
         stopped = h.status()
         self.assertEqual(stopped["state"], "прервано")
         self.assertFalse(stopped["active"])
@@ -284,17 +300,43 @@ class Cases(unittest.TestCase):
         cfg = json.loads(h.cfg.read_text())
         cfg["cli"]["command"] = str(self.base / "absent-cli")
         h.cfg.write_text(json.dumps(cfg))
-        started = call([*h.base_cmd, "run", "--ticket", str(h.ticket), "--background"])
+        started = call(
+            [
+                *h.base_cmd,
+                "run",
+                "--ticket",
+                str(h.ticket),
+                "--hint",
+                "Проверь subscription.py:2",
+                "--background",
+            ]
+        )
         self.assertEqual(started.returncode, 0, started.stderr)
         done = call([*h.base_cmd, "status", "--watch"])
-        self.assertIn("Ошибка расследования", done.stdout)
-        self.assertEqual(h.status()["state"], "ошибка")
-        self.assertIsNone(h.status()["report"])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        status = h.status()
+        self.assertEqual(status["state"], "готово")
+        self.assertEqual(status["questions"][0]["status"], "частичный")
+        self.assertIn("Модель недоступна", (h.case / "progress.log").read_text())
+        partial = (h.case / "report.md").read_bytes()
+        first = h.journal()
+        self.assertTrue(any(row["kind"] == "read" and LINE in r["out"] for row, r in first))
+        retry = call([*h.base_cmd, "resume", h.case.name, "--background"])
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(h.journal(), first)
         (self.base / "absent-cli").symlink_to(self.base / "scenario-cli")
         resumed = call([*h.base_cmd, "resume", h.case.name, "--background"])
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
         finished = call([*h.base_cmd, "status", "--watch"])
         self.assertIn("Обработано вопросов: 2/2", finished.stdout)
+        self.assertEqual((h.case / "report-v1.md").read_bytes(), partial)
+        journal = h.journal()
+        self.assertEqual(journal[: len(first)], first)
+        self.assertEqual({row["epoch"] for row, _ in journal}, {1, 2})
+        self.assertEqual(sum(row["kind"] == "test" for row, _ in journal), 1)
+        again = call([*h.base_cmd, "resume", h.case.name])
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(h.journal(), journal)
 
 
 if __name__ == "__main__":

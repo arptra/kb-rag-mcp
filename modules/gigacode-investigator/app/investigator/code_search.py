@@ -53,6 +53,14 @@ class CodeSearch:
     """BM25 over files with path and declaration bonuses. Emit standard file:line rows."""
 
     def __init__(self, query):
+        # A filename from the ticket can be relative to a nested source root.
+        # Match complete path components, never a similar test or backup file.
+        file_query = re.fullmatch(
+            r"([\w./-]+\.(?:java|kt|py|go|rs|js|ts|scala|cs|sql))(?:#(\w+))?", query
+        )
+        self.filename = file_query[1] if file_query else ""
+        if file_query:
+            query = file_query[2] or ""
         self.query = terms(query)
         names = [v.casefold() for v in _WORD.findall(query)]
         self.names = set(names) & self.query
@@ -64,7 +72,12 @@ class CodeSearch:
         self.literal = query.casefold().strip()
         self.fallback = []
 
+    def accepts(self, path):
+        return not self.filename or ("/" + path).endswith("/" + self.filename)
+
     def add(self, path, lines):
+        if not self.accepts(path):
+            return
         path_terms = self.query & terms(path)
         rows = []
         freq = Counter()
@@ -75,7 +88,7 @@ class CodeSearch:
             words = list(tokens(line))
             size += len(words)
             matches = set(words) & self.query
-            if not matches and not path_terms:
+            if not matches and not path_terms and not self.filename:
                 if self.literal and len(self.fallback) < 40 and self.literal in line.casefold():
                     self.fallback.append((1, f"{path}:{number}: {clean(line[:480])}"))
                 continue

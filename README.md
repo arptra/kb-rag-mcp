@@ -13,6 +13,7 @@
 
 Отдельные пошаговые инструкции:
 
+- [**Установить Investigator одним сообщением в GigaCode**](modules/gigacode-investigator/INSTALL-PROMPT.txt) — скопируйте промпт в чат из папки харнеса. Если GitHub в банке недоступен, приложите [ZIP для установки без GitHub](output/gigacode-investigator.zip). [Примеры запуска](modules/gigacode-investigator/README.md).
 - [план общего агентского сервиса и экспериментальный адаптер GigaCode для LangGraph](README.agent-service.md);
 - [агенты портала, установка и подключение модели](README.agents.md);
 - [самостоятельный API GigaCode/Qwen Code: выбор модели, усилия и HTTPS](modules/gigacode-api/README.md);

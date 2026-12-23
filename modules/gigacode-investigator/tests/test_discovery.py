@@ -81,6 +81,7 @@ class Discovery(unittest.TestCase):
         cli = folder / "gigacode"
         shutil.copyfile(ROOT / "tests/discovery_cli.py", cli)
         cli.chmod(0o755)
+        (folder / "no-investigator-config").write_text(json.dumps({"data_mode": "test"}))
         env = dict(
             os.environ,
             PATH=str(folder) + os.pathsep + os.environ["PATH"],

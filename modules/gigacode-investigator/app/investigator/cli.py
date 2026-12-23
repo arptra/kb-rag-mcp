@@ -11,9 +11,20 @@ import time
 import uuid
 from pathlib import Path
 
-from . import memory
-from .access import WAITING, key_path, ssh_url
-from .common import CASE_HOME, ID, clean, cli_info, config, dump, proc, write
+from . import attachments, memory
+from .access import WAITING, forget_keys, key_path, remembered_key, ssh_url, update_reference
+from .common import (
+    CASE_HOME,
+    DEFAULT_CONFIG,
+    ID,
+    clean,
+    cli_info,
+    config,
+    digest,
+    dump,
+    proc,
+    write,
+)
 from .engine import Coordinator
 from .pixel_agents import PixelAgents
 from .progress import INTERVAL, RUNNING, heartbeat, show, snapshot
@@ -30,6 +41,7 @@ def parser():
     p.add_argument("--home", type=Path, default=CASE_HOME, help="постоянный каталог дел")
     p.add_argument("--config", type=Path, help="JSON с профилем CLI и источниками")
     sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("forget-ssh", help="забыть ссылки на SSH-ключи для всех профилей в --home")
     d = sub.add_parser("doctor")
     d.add_argument(
         "--smoke", action="store_true", help="проверить живой ответ модели на нейтральный запрос"
@@ -39,6 +51,15 @@ def parser():
     complaint.add_argument("--ticket", type=Path)
     complaint.add_argument("--complaint", help="текст жалобы")
     r.add_argument("--repo", type=Path, help="добавить локальный Git-репозиторий")
+    r.add_argument(
+        "--evidence",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="приложить локальную выгрузку истории. Параметр можно повторять",
+    )
+    r.add_argument("--hint", help="подсказка по коду и источникам отдельно от жалобы")
     r.add_argument("--max-workers", type=int)
     r.add_argument("--background", action="store_true", help="вернуть ID сразу и вести дело в фоне")
     r.add_argument(
@@ -53,6 +74,10 @@ def parser():
         default=None,
         help="учитывать и сохранять опыт других дел",
     )
+    hook = sub.add_parser("chat-hook", help="события интерактивного GigaCode")
+    hook.add_argument("--project", type=Path, required=True)
+    view = sub.add_parser("chat-read", help="краткая сводка текущего дела для GigaCode")
+    view.add_argument("case_id")
     slash = sub.add_parser("slash", help="вызов из команд GigaCode")
     slash.add_argument("--source", type=Path)
     slash.add_argument("--commands-dir", type=Path)
@@ -61,6 +86,7 @@ def parser():
         choices=(
             "office",
             "office-demo",
+            "investigate",
             "investigate-status",
             "investigate-memory",
             "investigate-feedback",
@@ -84,6 +110,15 @@ def parser():
         "metrics", help="сопоставить прежние и активные расследования одинаковых жалоб"
     )
     metrics.add_argument("--json", action="store_true")
+    evaluation = sub.add_parser(
+        "evaluate", help="Сверить версии или закрытые дела с независимой разметкой"
+    )
+    evaluation.add_argument("manifest", type=Path)
+    evaluation.add_argument(
+        "--strict",
+        action="store_true",
+        help="Вернуть 1 при любом промахе в первых пяти версиях или неверном диагнозе",
+    )
     m = sub.add_parser("memory", help="рейтинг стратегий по завершённым делам")
     m.add_argument("--rebuild", action="store_true", help="восстановить индекс из журнала дел")
     m.add_argument("--json", action="store_true")
@@ -115,6 +150,11 @@ def parser():
             a.add_argument("case_id")
         if cmd == "resume":
             a.add_argument("--background", action="store_true", help="продолжить дело в фоне")
+            a.add_argument(
+                "--extend",
+                action="store_true",
+                help="один раз продлить исчерпанный бюджет частичного дела",
+            )
             a.add_argument("--coordinator-fd", type=int, help=argparse.SUPPRESS)
         if cmd == "amend":
             a.add_argument(
@@ -126,6 +166,8 @@ def parser():
 
 
 def ticket_text(file):
+    if not file.is_file():
+        raise ValueError("Требуется обычный файл тикета")
     if file.stat().st_size > 500_000:
         raise ValueError("Тикет больше 500 КБ; передайте текст тикета без вложенных дампов")
     ticket = clean(file.read_text(encoding="utf-8-sig")).strip()
@@ -137,17 +179,28 @@ def ticket_text(file):
 async def work(c):
     ticker = asyncio.create_task(heartbeat(c))
     try:
+        cfg = c.get("config")
+        if "data_mode" not in cfg:
+            cfg["data_mode"] = "production"
+            c.put("config", cfg)
         if not c.get("cli_version"):
             c.stage("Проверяю доступность GigaCode CLI")
-            cfg = c.get("config")
             info = await asyncio.to_thread(cli_info, cfg)
             if not info["available"]:
-                raise ValueError(
-                    info["reason"] + ". Проверьте investigate doctor или задайте INVESTIGATE_CLI."
-                )
-            cfg["cli"]["command"] = info["path"]
-            c.put("config", cfg)
-            c.put("cli_version", info["version"] or "неизвестна")
+                reason = clean(info["reason"])
+                if c.get("verification") or (
+                    not cfg.get("sources") and not c.get("input_warnings")
+                ):
+                    raise ValueError(
+                        reason + ". Проверьте investigate doctor или задайте INVESTIGATE_CLI."
+                    )
+                c.put("cli_unavailable", reason)
+                c.event("*", f"Модель недоступна ({reason}). Продолжаю проверку источников")
+            else:
+                cfg["cli"]["command"] = info["path"]
+                c.put("config", cfg)
+                c.put("cli_unavailable", "")
+                c.put("cli_version", info["version"] or "неизвестна")
         if c.get("verification"):
             from .verify import Verifier
 
@@ -164,6 +217,19 @@ def advance(c):
     if c.get("status") == "готово":
         print(c.path / ("verify.md" if c.get("verification") else "report.md"))
         return
+    cfg = c.get("config")
+    if (
+        "data_mode" not in cfg
+        and not c.get("verification")
+        and any(row["kind"] in {"lookup", "call", "search", "test"} for row in c.rows())
+    ):
+        # An old active ledger may already contain forecasts accepted solely
+        # on stand data. Keep the old journal intact, but never inherit that verdict.
+        new_revision(c, (c.path / "ticket.md").read_text(), dict(cfg, data_mode="production"))
+        c.event(
+            "*",
+            "Дело начато до разделения контуров. Предыдущие проверки сохранены в старой редакции.",
+        )
     c.put("status", "работает")
     c.deadline = c.get("deadline")
     c.office = PixelAgents(c.path)
@@ -289,7 +355,7 @@ def launch_background(c, lock):
                     "--coordinator-fd",
                     str(lock.fileno()),
                 ],
-                env=dict(os.environ, INVESTIGATE_SSH_KEY=c.ssh_key or ""),
+                env=dict(os.environ, INVESTIGATE_SSH_KEY=c.ssh_key or "", INVESTIGATE_INTERNAL="1"),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=log,
@@ -362,17 +428,29 @@ def _solver_status(cfg):
         print("Если Z3 не запускается, задайте solver_backend=python.")
 
 
-def doctor(cfg, smoke, key):
+def doctor(cfg, smoke, key, home=CASE_HOME):
     info = cli_info(cfg)
     print("CLI:", dump(info))
     _solver_status(cfg)
     for name, s in cfg["sources"].items():
-        if s["kind"] == "git" and (address := ssh_url(s["url"], cfg.get("ssh_base"))):
-            if not key:
+        address = ssh_url(s["url"], cfg.get("ssh_base")) if s["kind"] == "git" else None
+        if address:
+            selected = key or remembered_key(home, cfg, address)
+            if not selected:
                 print(f"{name}: для проверки SSH передайте --ssh-key PATH")
                 continue
-            s = dict(s, url=address, ssh_key=key)
+            s = dict(s, url=address, ssh_key=selected)
         ok, why = probe(s)
+        if address and (
+            (ok and key)
+            or (
+                not ok
+                and re.search(
+                    "permission denied|publickey|load key|bad permissions|identity file", why, re.I
+                )
+            )
+        ):
+            update_reference(home, cfg, address, selected, ok)
         print(f"{name}: {'OK' if ok else 'недоступен'} · {why}")
     for name, why in cfg.get("unmapped", {}).items():
         print(f"{name}: пропущен · {why}")
@@ -388,16 +466,182 @@ def doctor(cfg, smoke, key):
     return 0 if info["available"] else 1
 
 
-def main():
-    a = parser().parse_args()
+def new_revision(c, revised, cfg, restored=None):
+    """Archive the previous report. Receipts stay in the journal under their old epoch."""
+    asyncio.run(c.recover())
+    epoch = c.get("epoch")
+    extension = c.get("budget_extension", {})
+    if extension.get("epoch") == epoch:
+        cfg.update(extension["base"])
+    write(c.path / f"ticket-v{epoch}.md", (c.path / "ticket.md").read_text())
+    (c.path / "experience.json").unlink(missing_ok=True)
+    if (c.path / "report.md").exists():
+        write(c.path / f"report-v{epoch}.md", (c.path / "report.md").read_text())
+    for suffix in ("html", "md"):
+        brief = c.path / f"brief.{suffix}"
+        if brief.is_file():
+            brief.replace(c.path / f"brief-v{epoch}.{suffix}")
+    c.db.execute("BEGIN")
+    try:
+        c.db.execute("DELETE FROM questions")
+        c.put("epoch", epoch + 1)
+        c.put("config", {"active_experiments": True, **cfg})
+        if restored:
+            c.put("cli_version", restored["version"] or "неизвестна")
+            c.put("cli_unavailable", "")
+        c.put("ssh_prompts", 0)
+        c.put("split_done", False)
+        c.put("instructions", PROMPT_REV)
+        c.put("summary_order", [])
+        c.put("paused_at", None)
+        c.put("status", "исправлен")
+        c.put("deadline", time.time() + c.get("config")["case_seconds"])
+        c.put("created", time.time())
+        c.put("ticket_context", revised[:1800])
+        c.put("ticket_text", revised)
+        c.db.execute("COMMIT")
+    except BaseException:
+        c.db.execute("ROLLBACK")
+        raise
+
+
+def extend_budget(c):
+    """Continue just the budget-limited questions once in this receipt namespace."""
+    if c.get("status") != "готово" or c.get("verification"):
+        print("Продление доступно только для завершённого расследования с частичным результатом.")
+        return False
+    epoch = c.get("epoch")
+    if c.get("budget_extension", {}).get("epoch") == epoch:
+        print("Для этой редакции дополнительный бюджет уже использован.")
+        return False
+    cfg = c.get("config")
+    # Keep the same caps as common.config. The deadline gives one fresh time window.
+    caps = {"rounds": 40, "checks_per_question": 100}
+    base = {name: cfg[name] for name in caps}
+    limits = {name: min(2 * base[name], maximum) for name, maximum in caps.items()}
+    stops = {"Исчерпано время дела", "Исчерпан лимит проверок", "Исчерпан лимит раундов"}
+    pending = [q for q in c.questions() if q["status"] == "частичный" and q.get("stop") in stops]
+    if not pending:
+        print("Нет частичных вопросов с исчерпанным лимитом времени, проверок или раундов.")
+        return False
+    reopen = [
+        q
+        for q in pending
+        if q["round"] < limits["rounds"]
+        and not (
+            q["stop"] == "Исчерпан лимит проверок"
+            and limits["checks_per_question"] == base["checks_per_question"]
+        )
+    ]
+    if not reopen:
+        print("Достигнут верхний предел проверок или раундов. Бюджет не изменён.")
+        return False
+    previous = c.path / f"report-v{epoch}-before-extend.md"
+    write(previous, (c.path / "report.md").read_text())
+    reasons = {q["id"]: q["stop"] for q in reopen}
+    c.db.execute("BEGIN")
+    try:
+        for q in reopen:
+            q.update(status="открыт", stalls=0)
+            q.pop("stop")
+            c.save(q)
+        c.put("budget_extension", {"epoch": epoch, "base": base, "reasons": reasons})
+        c.put("config", {**cfg, **limits})
+        c.put("deadline", time.time() + cfg["case_seconds"])
+        c.put("status", "запускается")
+        c.db.execute("COMMIT")
+    except BaseException:
+        c.db.execute("ROLLBACK")
+        raise
+    c.event(
+        "*",
+        f"Продлеваю расследование по вопросам {', '.join(reasons)}. Предыдущий отчёт · {previous.name}",
+    )
+    return True
+
+
+def retry_partial(c, profile):
+    """An explicit resume can retry a partial investigation after the CLI is restored."""
+    if (
+        c.get("status") != "готово"
+        or not c.get("cli_unavailable")
+        or c.get("verification")
+        or not any(q.get("status") == "частичный" for q in c.questions())
+    ):
+        return
+    cfg = c.get("config")
+    if profile:
+        if not profile.is_file():
+            raise ValueError("Указанный файл конфигурации не найден")
+        cfg["cli"] = config(profile)["cli"]
+    elif os.getenv("INVESTIGATE_CLI"):
+        cfg["cli"]["command"] = os.environ["INVESTIGATE_CLI"]
+    info = cli_info(cfg)
+    if not info["available"]:
+        print("Модель по-прежнему недоступна. Сохраняю частичный отчёт без повторных проверок.")
+        return
+    cfg["cli"]["command"] = info["path"]
+    new_revision(c, (c.path / "ticket.md").read_text(), cfg, restored=info)
+    c.event("*", "Модель восстановлена. Начинаю новую редакцию расследования")
+
+
+def main(argv=None, *, chat_project=None):
+    a = parser().parse_args(argv)
     os.umask(0o077)
     home = a.home.expanduser().resolve()
     try:
-        if a.cmd == "slash":
+        if a.cmd in {"chat-hook", "chat-read"}:
+            from . import chat
+
+            if a.cmd == "chat-hook":
+                print(dump(chat.handle(home, a.config, a.project)))
+            else:
+                print(chat.summary(chat._state(home, a.case_id, wait=10)))
+            return 0
+        from_chat = a.cmd == "slash" and a.name == "investigate"
+        blocks = []
+        warnings = []
+        if from_chat:
+            from . import inline
+            from .prompt_input import run_options
+
+            body, blocks = inline.extract(" ".join(a.arguments))
+            options = run_options([body])
+            warnings = options.pop("warnings", [])
+            locator = inline.hint(blocks)
+            if locator:
+                options["hint"] = (
+                    options.get("hint", "") + "\nКлюч локальной выгрузки · " + locator
+                ).strip()
+            # --name=value keeps leading dashes in the literal value, never as new switches.
+            flags = [f"--evidence={value}" for value in options.pop("evidence", [])]
+            flags.extend(f"--{name.replace('_', '-')}={value}" for name, value in options.items())
+            a = parser().parse_args(
+                ["run", "--background", *flags],
+                namespace=argparse.Namespace(home=home, config=a.config),
+            )
+        elif a.cmd == "slash":
             from .slash import dispatch
 
             return dispatch(home, a)
         env_key = os.environ.pop("INVESTIGATE_SSH_KEY", None)
+        if a.cmd == "forget-ssh":
+            print("Удалено ссылок на ключи SSH:", forget_keys(home))
+            return 0
+        if a.cmd == "evaluate":
+            from .evaluation import evaluate
+
+            result = evaluate(home, a.manifest)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return int(
+                a.strict
+                and any(
+                    r["top5"] is False
+                    or r["unexpected"]
+                    or ("accepted" in r and r.get("correct") is not True)
+                    for r in result["results"]
+                )
+            )
         if a.cmd == "metrics":
             from .metrics import display as show_metrics
 
@@ -414,6 +658,8 @@ def main():
             c = prepare(home, a, latest)
             c.ssh_key = key
             with c.lock() as lock:
+                if c.get("config").get("data_mode") == "test":
+                    c.event("*", "Синтетический режим test. Не используйте его для реальных жалоб.")
                 print("Проверка:", c.path.name, flush=True)
                 print("Журнал:", c.path / "progress.log", flush=True)
                 if a.background:
@@ -427,8 +673,9 @@ def main():
             if a.cmd == "run":
                 print("Читаю настройки источников расследования…", flush=True)
             cfg = config(a.config, getattr(a, "repo", None))
+            cfg["ssh_profile"] = digest(str((a.config or DEFAULT_CONFIG).expanduser().resolve()))
             if a.cmd == "doctor":
-                return doctor(cfg, a.smoke, key)
+                return doctor(cfg, a.smoke, key, home)
             if a.cmd == "memory":
                 if a.rebuild:
                     memory.rebuild(home, cfg)
@@ -451,14 +698,39 @@ def main():
             for option in ("memory", "speculation"):
                 if getattr(a, option) is not None:
                     cfg[option] = getattr(a, option)
-            if not cfg["sources"]:
+            snapshots = attachments.collect(a.evidence, inline=blocks)
+            if (
+                from_chat
+                and not a.repo
+                and not any(s.get("kind") == "git" for s in cfg["sources"].values())
+                and (Path.cwd() / ".git").exists()
+            ):
+                # Treat the open checkout as read-only. Running new test commands
+                # always needs an explicit harness configuration.
+                label = "workspace" if "workspace" not in cfg["sources"] else "current-worktree"
+                cfg["sources"].setdefault(
+                    label, {"kind": "git", "url": str(Path.cwd()), "checks": {}}
+                )
+            if chat_project:
+                # The free-form route always concerns a real support incident.
+                cfg["data_mode"] = "production"
+            if not cfg["sources"] and not snapshots and from_chat:
+                warnings.append(
+                    "В этой папке нет MCP, локального репозитория и выгрузок. Будут доступны только сведения обращения."
+                )
+            if not cfg["sources"] and not snapshots and not from_chat:
                 raise ValueError(
-                    "Не обнаружены источники расследования. Запустите investigate doctor из папки харнеса или укажите его действующий профиль в INVESTIGATE_MCP_SETTINGS."
+                    "Не обнаружены источники расследования. Приложите выгрузку через --evidence PATH. Запустите investigate doctor из папки харнеса или укажите его действующий профиль в INVESTIGATE_MCP_SETTINGS."
                 )
             if a.max_workers is not None:
                 if not 1 <= a.max_workers <= 32:
                     raise ValueError("max-workers должен быть от 1 до 32")
                 cfg["workers"] = a.max_workers
+            from .prompt_input import hint_text
+
+            if from_chat and a.repo:
+                cfg["sources"]["workspace"]["checks"] = {}
+            hint = hint_text(a.hint or "")
             ticket = ticket_text(a.ticket) if a.ticket else clean(a.complaint).strip()
             if not ticket or len(ticket.encode()) > 500_000:
                 raise ValueError("Нужна непустая жалоба до 500 КБ")
@@ -472,17 +744,39 @@ def main():
             c = Case(path, cfg["workers"], create=True)
             c.ssh_key = key
             with c.lock() as lock:
+                override_test = bool(snapshots) and cfg.get("data_mode") == "test"
+                attachments.save(c.path, cfg, snapshots)
                 c.put("config", cfg)
+                if chat_project:
+                    c.put("chat_project", str(chat_project))
+                if warnings:
+                    c.put("input_warnings", warnings)
+                    for warning in warnings:
+                        c.event("*", warning)
                 c.put("epoch", 1)
                 c.put("ssh_prompts", 0)
                 c.put("created", time.time())
                 c.put("deadline", time.time() + cfg["case_seconds"])
                 c.put("instructions", PROMPT_REV)
                 c.put("status", "запускается")
+                if hint:
+                    c.put("operator_prompt", hint)
                 c.put("ticket_context", ticket[:1800])
                 write(c.path / "ticket.md", ticket)
                 print("Дело:", c.path.name, flush=True)
                 print("Журнал:", c.path / "progress.log", flush=True)
+                if override_test:
+                    c.event(
+                        "*",
+                        "Синтетический режим test отключён из-за вложений. Не используйте его для реальных жалоб.",
+                    )
+                if snapshots:
+                    c.event(
+                        "*",
+                        f"Сохранено локальных снимков · {len(snapshots)}. Режим данных production",
+                    )
+                if cfg.get("data_mode") == "test":
+                    c.event("*", "Синтетический режим test. Не используйте его для реальных жалоб.")
                 c.stage("Запуск координатора")
                 if a.background:
                     launch_background(c, lock)
@@ -501,6 +795,9 @@ def main():
             c.ssh_key = key
             if a.cmd == "status":
                 display(c, a)
+                return 0
+            if a.cmd == "resume" and a.extend and c.owned():
+                print("Расследование уже выполняется. Бюджет не изменён.")
                 return 0
             with c.lock(getattr(a, "coordinator_fd", None)) as lock:
                 if a.cmd == "report":
@@ -523,39 +820,14 @@ def main():
                     return 0
                 if a.cmd == "amend":
                     revised = ticket_text(a.ticket)
-                    old = (c.path / "ticket.md").read_text()
-                    if revised != old:
-                        asyncio.run(c.recover())
-                        epoch = c.get("epoch")
-                        write(c.path / f"ticket-v{epoch}.md", old)
-                        (c.path / "experience.json").unlink(missing_ok=True)
-                        if (c.path / "report.md").exists():
-                            write(
-                                c.path / f"report-v{epoch}.md", (c.path / "report.md").read_text()
-                            )
-                        for suffix in ("html", "md"):
-                            brief = c.path / f"brief.{suffix}"
-                            if brief.is_file():
-                                brief.replace(c.path / f"brief-v{epoch}.{suffix}")
-                        c.db.execute("BEGIN")
-                        try:
-                            c.db.execute("DELETE FROM questions")
-                            c.put("epoch", epoch + 1)
-                            c.put("config", {"active_experiments": True, **c.get("config")})
-                            c.put("ssh_prompts", 0)
-                            c.put("split_done", False)
-                            c.put("instructions", PROMPT_REV)
-                            c.put("summary_order", [])
-                            c.put("paused_at", None)
-                            c.put("status", "исправлен")
-                            c.put("deadline", time.time() + c.get("config")["case_seconds"])
-                            c.put("created", time.time())
-                            c.put("ticket_context", revised[:1800])
-                            c.put("ticket_text", revised)
-                            c.db.execute("COMMIT")
-                        except BaseException:
-                            c.db.execute("ROLLBACK")
-                            raise
+                    if revised != (c.path / "ticket.md").read_text():
+                        new_revision(c, revised, c.get("config"))
+                elif a.cmd == "resume" and a.coordinator_fd is None:
+                    if a.extend:
+                        if not extend_budget(c):
+                            return 0
+                    else:
+                        retry_partial(c, a.config)
                 if c.get("ticket_text"):
                     write(c.path / "ticket.md", c.get("ticket_text"))
                 if a.cmd == "resume" and a.background and c.get("status") != "готово":

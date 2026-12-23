@@ -5,7 +5,17 @@ import json
 import re
 import time
 
-from . import branches, resolver, search_policy, solver, trial
+from . import (
+    branches,
+    evolution,
+    fixture,
+    incident,
+    provenance,
+    resolver,
+    search_policy,
+    solver,
+    trial,
+)
 from .common import digest, dump
 from .discovery import words
 
@@ -40,12 +50,40 @@ def view(q):
     keys = {h["id"] for h in visible}
     return {
         **{k: s[k] for k in ("observed", "unknown", "conflict", "missing")},
+        "model_version": s.get("model_version", 1),
+        "versions": s.get("versions", {}),
+        "needed_fields": s.get("needed_fields", []),
+        "attempts": {
+            attempt: {
+                **{
+                    k: row.get(k)
+                    for k in (
+                        "observed",
+                        "unknown",
+                        "versions",
+                        "deployed",
+                        "conflict",
+                        "missing",
+                        "disputed_fields",
+                        "needed_fields",
+                    )
+                },
+                "alive": [hid for hid in row["alive"] if hid in keys],
+                "alive_total": len(row["alive"]),
+                "probes": row["probe_ids"],
+                "predictions": {hid: row["predictions"][hid] for hid in keys},
+            }
+            for attempt, row in s.get("attempts", {}).items()
+        },
         "alive": sorted(keys),
         "alive_total": len(alive),
         "mechanisms": [hid for hid in s["mechanisms"] if hid in keys],
         "predictions": {hid: s["predictions"][hid] for hid in keys},
         "hypotheses": visible,
         "domains": s["model"]["domains"],
+        "fields": s["model"].get("fields", {}),
+        "constraints": s["model"].get("constraints", []),
+        "recheck_trials": s.get("recheck_trials", []),
         "trials": [
             {
                 **{k: r[k] for k in ("id", "sha", "score", "actual_control", "actual", "status")},
@@ -64,6 +102,7 @@ def view(q):
                         "fact",
                         "value",
                         "channel",
+                        "attempt",
                         "score",
                         "conflict",
                     )
@@ -78,16 +117,6 @@ def view(q):
     }
 
 
-def _origin(source):
-    """Configuration aliases of one endpoint are not independent witnesses."""
-    kind = source["kind"]
-    if kind == "mcp":
-        return (kind, source["server"])
-    if kind == "history_files":
-        return (kind, source["path"])
-    return (kind, dump(source.get("argv")))
-
-
 def _history(co, q):
     for row in co.c.rows(q["id"]):
         if row["q"] != q["id"] or row["kind"] not in {"lookup", "call"} or not row["result"]:
@@ -97,87 +126,82 @@ def _history(co, q):
             yield intent["source"], co.c.receipt(row)
 
 
-def _bind(q, s, reads):
-    if q["operation"] and q["attempt"]:
-        return
-    anchors = (
-        [q["operation"]]
-        if q["operation"]
-        else list(
-            dict.fromkeys(t for t in re.findall(r"[\w-]{3,}", q["quote"]) if re.search(r"\d", t))
-        )
-    )
-    pairs = {}
-    for source, r in reads:
-        for anchor in anchors:
-            pair = resolver.identity(r, anchor)
-            if (
-                pair
-                and (not q["attempt"] or q["attempt"] == pair[1])
-                and (not q["operation"] or q["operation"] == pair[0])
-            ):
-                pairs[pair] = dict(source=source, id=r["id"], anchor=anchor)
-    if len(pairs) == 1:
-        pair, s["binding"] = pairs.popitem()
-        q["operation"], q["attempt"] = pair
+def multi_attempt(q):
+    return len((q.get("active") or {}).get("attempts", {})) > 1
+
+
+def _scope(s, attempt):
+    row = s["attempts"][attempt]
+    scoped = dict(s)
+    for k in ("attempts", "binding", "deployed"):
+        scoped.pop(k, None)
+    scoped.update(row)
+    scoped["scoped"] = True
+    scoped["probes"] = [p for p in s["probes"] if p.get("attempt") == attempt]
+    scoped["trials"] = _current(scoped) if scoped.get("deployed") else []
+    return scoped
+
+
+def scoped_question(q, attempt):
+    """Project a question for verification. Never save a projection over the original."""
+    if not isinstance(attempt, str) or attempt not in q["active"].get("attempts", {}):
+        raise ValueError("Нет первичной записи для этой попытки")
+    return dict(q, attempt=attempt, active=_scope(q["active"], attempt))
 
 
 def _observe(co, q, s):
-    spec = s["model"]
-    reads = list(_history(co, q))
-    _bind(q, s, reads)
-    fields = {key: spec.get("fields", {}).get(key, key) for key in spec["domains"]}
-    records = [
-        (
-            name,
-            r,
-            *resolver.observations(r, q["operation"], q["attempt"], set(fields.values()) | {"sha"}),
+    s.setdefault("model_version", 1)
+    rows = incident.index(co, q, s, _history(co, q))
+    previous = s.pop("deployed", None)
+    s.pop("binding", None)
+    if len(rows) > 1:
+        if branch := s.get("branch"):
+            # A different revision needs its own read of the same expression.
+            matches = branches.mine(co.evidence(q), q["id"])
+            for row in rows.values():
+                found = [
+                    b
+                    for b in matches
+                    if b["sha"] == row.get("deployed")
+                    and all(b[k] == branch[k] for k in ("path", "source", "when"))
+                ]
+                if len(found) == 1:
+                    row["branch"] = found[0]
+        s["attempts"] = rows
+        # The aggregate is deliberately not a synthetic event. Do not select
+        # amounts, timings, versions or predictions from a preferred attempt.
+        s.update(
+            observed={},
+            disputed_fields=[],
+            unknown=sorted(s["model"]["domains"]),
+            predictions={h["id"]: None for h in s["model"]["hypotheses"]},
+            versions={},
+            version_evidence={},
+            version_conflicts=[],
+            attempt="",
         )
-        for name, r in reads
-    ]
-    observed, conflicts = {}, []
-    for key, field in fields.items():
-        measurements = [
-            {"id": r["id"], "source": name, "value": values[field]}
-            for name, r, values, _ in records
-            if field in values
-        ]
-        if (
-            any(field in disputed for _, _, _, disputed in records)
-            or len({dump(v["value"]) for v in measurements}) > 1
-        ):
-            conflicts.append(key)
-        elif measurements:
-            observed[key] = measurements[0]
-    s["observed"] = observed
-    s["unknown"] = sorted(spec["domains"].keys() - observed.keys())
-    s["predictions"] = solver.predictions(spec, {k: v["value"] for k, v in observed.items()})
-    s["disputed_fields"] = conflicts
-    # A later historical checkout supersedes a test of HEAD. Keep the original
-    # run for audit and never intersect results from two different revisions.
-    primary = {name for name, _ in reads} - {p["source"] for p in s["probes"]}
-    shas = {
-        value
-        for name, _, values, _ in records
-        if name in primary
-        and isinstance(value := values.get("sha"), str)
-        and trial.SHA.fullmatch(value)
-    }
-    previous_sha = s.get("deployed")
-    if len(shas) > 1 or any(
-        "sha" in disputed for name, _, _, disputed in records if name in primary
-    ):
-        conflicts.append("sha")
-    elif shas:
-        s["deployed"] = shas.pop()
-        if s["deployed"] != previous_sha and not s.get("pending"):
-            s.pop("test_stop", None)
+        revisions = {v.get("deployed") for v in rows.values()}
+        if len(revisions) == 1 and None not in revisions:
+            s["deployed"] = revisions.pop()
+    else:
+        s.pop("attempts", None)
+        s.update(next(iter(rows.values())))
+    if s.get("deployed") != previous and not s.get("pending"):
+        s.pop("test_stop", None)
     if s["trials"]:
         s["coverage"] = search_policy.ochiai(_current(s))
 
 
 def _current(s):
-    return [t for t in s["trials"] if not s.get("deployed") or t["sha"] == s["deployed"]]
+    recheck = set(s.get("recheck_trials", []))
+    test = s.get("model", {}).get("test", {})
+    return [
+        t
+        for t in s["trials"]
+        if t["id"] not in recheck
+        and (not s.get("deployed") or t["sha"] == s["deployed"])
+        and (not test or t["source"] == test.get("source"))
+    ]
 
 
 def _reconcile(s, p):
@@ -192,7 +216,7 @@ def _reconcile(s, p):
         p["supported"] = [
             hid
             for hid, expected in s["predictions"].items()
-            if hid in p["expected"] and expected == actual
+            if p["expected"].get(hid) == p["field"] + "=" + actual and expected == actual
         ]
         p["unknown"] = [
             hid
@@ -202,6 +226,26 @@ def _reconcile(s, p):
 
 
 def _resolve(s):
+    if not s.get("attempts"):
+        return _resolve_one(s)
+    for attempt, row in s["attempts"].items():
+        scope = _scope(s, attempt)
+        _resolve_one(scope)
+        row.update(
+            {k: scope[k] for k in ("alive", "conflict", "mechanisms", "missing", "needed_fields")}
+        )
+        row["probe_ids"] = [p["id"] for p in scope["probes"]]
+    rows = s["attempts"].values()
+    s["alive"] = sorted({hid for row in rows for hid in row["alive"]})
+    s["mechanisms"] = sorted({hid for row in rows for hid in row["mechanisms"]})
+    s["conflict"] = any(row["conflict"] for row in rows)
+    first = min(rows, key=lambda row: (not row["conflict"], len(row["alive"]) == 1, row["attempt"]))
+    s["missing"] = f"Попытка {first['attempt']} · {first['missing']}"
+    s["needed_fields"] = first["needed_fields"]
+    s["needed_attempt"] = first["attempt"]
+
+
+def _resolve_one(s):
     # Local runs narrow a mechanism on one revision. Only primary history can
     # discriminate causes of the actual attempt, even if the local run succeeds.
     ids = [h["id"] for h in s["model"]["hypotheses"]]
@@ -237,6 +281,7 @@ def _resolve(s):
         ),
         None,
     )
+    s["needed_fields"] = []
     if s["disputed_fields"]:
         field = s["disputed_fields"][0]
         s["missing"] = f"Значение {field} в первичной записи спорной попытки"
@@ -250,15 +295,17 @@ def _resolve(s):
         )
     elif s["unknown"] and unknown_outcome:
         actual = unknown_outcome["value"]
-        variable = solver.next_observation(
+        variables = solver.next_observations(
             s["model"],
             {k: v["value"] for k, v in s["observed"].items()},
             s["alive"],
             actual if isinstance(actual, str) else dump(actual),
         )
-        if variable:
-            field = s["model"].get("fields", {}).get(variable, variable)
-            s["missing"] = f"Значение поля {field} в первичной записи"
+        if variables:
+            fields = s["model"].get("fields", {})
+            s["needed_fields"] = [fields.get(v, v) for v in variables]
+            label = "Значение поля" if len(variables) == 1 else "Значения полей"
+            s["missing"] = f"{label} {', '.join(s['needed_fields'])} в первичной записи"
         else:
             s["missing"] = "Идентификатор выполненной ветки в трассе исходного обработчика"
     elif remaining:
@@ -323,6 +370,11 @@ def _validate(model):
 def revision_read(q, owned):
     """Re-open the handler on the recorded build if the audit arrived after checkout."""
     s = q.get("active") or {}
+    if multi_attempt(q):
+        for attempt in s["attempts"]:
+            if read := revision_read(scoped_question(q, attempt), owned):
+                return read
+        return None
     sha = s.get("deployed")
     if not sha or "sha" in s.get("disputed_fields", []):
         return None
@@ -330,6 +382,9 @@ def revision_read(q, owned):
     reads = [r for r in owned if r.get("git") and r["action"].get("action") == "read"]
     for row in reversed(reads):
         job = row["action"]
+        service = s.get("services", {}).get(row["source"], row["source"])
+        if s.get("versions") and provenance.revision(s["versions"], service) != sha:
+            continue
         if row.get("code") or row["version"] == sha:
             continue
         if binding and (
@@ -414,7 +469,11 @@ def _targets(co, q, s):
             continue
         source = row["source"]
         entry = co.catalog.get(source, {})
-        sha = s.get("deployed") or entry.get("version")
+        service = s.get("services", {}).get(source, source)
+        if s.get("versions"):
+            sha = provenance.revision(s["versions"], service)
+        else:
+            sha = s.get("deployed") or entry.get("version")
         if not entry.get("checks") or not sha or sha != row["version"]:
             continue
         branch = s.get("branch")
@@ -435,19 +494,9 @@ def extend(co, q, receipt_id, extra):
     ):
         return False
     try:
-        if (
-            not isinstance(extra, dict)
-            or set(extra) - {"hypotheses", "probes", "test"}
-            or any(not isinstance(extra.get(key, []), list) for key in ("hypotheses", "probes"))
-        ):
-            raise ValueError("В extension разрешены hypotheses, probes и test")
         old = s["model"]
-        added = extra.get("hypotheses", [])
-        model = dict(
-            old,
-            hypotheses=old["hypotheses"] + added,
-            probes=old.get("probes", []) + extra.get("probes", []),
-        )
+        added = extra.get("hypotheses", []) if isinstance(extra, dict) else []
+        model, new_inputs = evolution.expand(old, extra)
         if "test" in extra:
             test = extra["test"]
             if not isinstance(test, dict) or not isinstance(test.get("source"), str):
@@ -459,7 +508,9 @@ def extend(co, q, receipt_id, extra):
                 or test.get("revision") != target["revision"]
             ):
                 raise ValueError("Нужна разрешённая проверка на прочитанной ревизии")
-            if any(run["supported"] for run in _current(s)) or old.get("test") == test:
+            if (not new_inputs and any(run["supported"] for run in _current(s))) or old.get(
+                "test"
+            ) == test:
                 raise ValueError("Повтор или замена уже подтверждённого эксперимента")
             model["test"] = test
         _validate(model)
@@ -484,22 +535,29 @@ def extend(co, q, receipt_id, extra):
             unique.setdefault(key, p)
         model["probes"] = list(unique.values())
         count = len(model["probes"]) - len(old.get("probes", []))
-        if not added and count <= 0 and "test" not in extra:
+        if (
+            not added
+            and count <= 0
+            and "test" not in extra
+            and all(old.get(k) == model.get(k) for k in ("domains", "fields", "constraints"))
+        ):
             return False
+        recheck = evolution.audit(s, model)
     except (ValueError, RecursionError) as exc:
         q["notes"].append("Расширение отклонено · " + str(exc)[:220])
         return False
-    s["model"] = model
-    s.setdefault("extensions", []).append(
-        dict(id=receipt_id, hypotheses=[h["id"] for h in added], probes=count)
-    )
+    evolution.commit(s, model, extra, receipt_id, count, recheck)
+    if new_inputs:
+        s.pop("attachment_attempts", None)
+        s.pop("test", None)
     if "test" in extra:
         s["extensions"][-1]["test"] = extra["test"]
         co.c.event(
             q["id"], f"Подключаю проверку {test['source']} · {test['check']} · {test['revision']}"
         )
-    if added or "test" in extra:
+    if added or any(k in extra for k in ("domains", "fields", "constraints", "test")):
         s.pop("test_stop", None)
+        s.pop("test_stops", None)
     _observe(co, q, s)
     _resolve(s)
     co.c.save(q)
@@ -512,6 +570,24 @@ def extend(co, q, receipt_id, extra):
 
 async def _design(co, q):
     """A new checkout or a primary record can make a previously invalid model feasible."""
+    if not co.cfg.get("active_experiments", True) or not co.cfg.get("experiment_passes", 2):
+        return
+    # A previous empty model response must not block a later, verified Git read.
+    try:
+        prepared = fixture.prepare(co, q)
+        if prepared:
+            model, branch = prepared
+            _validate(model)
+    except (ValueError, RecursionError) as exc:
+        msg = "Шаблон эксперимента отклонён · " + str(exc)[:220]
+        if msg not in q["notes"]:
+            co.c.event(q["id"], msg)
+            q["notes"].append(msg)
+        return
+    if prepared:
+        co.c.event(q["id"], f"Использую разрешённый шаблон · {model['test']['check']}")
+        _accept(co, q, model, branch, branch["evidence"], configured=True)
+        return
     count = q.get("design_count", 0)
     if count >= co.cfg.get("experiment_passes", 2):
         return
@@ -549,7 +625,13 @@ async def _design(co, q):
         q["notes"].append(msg)
         q.pop("design_signature", None)
         return
-    s = q["active"] = dict(model=model, design=result["id"], trials=[], probes=[], skipped=[])
+    _accept(co, q, model, branch, result["id"])
+
+
+def _accept(co, q, model, branch, design, *, configured=False):
+    s = q["active"] = dict(model=model, design=design, trials=[], probes=[], skipped=[])
+    if configured:
+        s["design_source"] = "fixture"
     if branch:
         s["branch"] = branch
         co.pin(q, {"pin": [branch["evidence"]]})
@@ -565,9 +647,13 @@ async def _design(co, q):
 
 async def _attach(co, q, s):
     """Revisit a history-only design once a verified Git test becomes available."""
-    from .store import PROMPT_REV
+    from .store import ADAPTIVE_REV, ATTACH_REV, DIAGNOSIS_REV, PROMPT_REV
 
-    if s.get("pending") or co.c.get("instructions") != PROMPT_REV or not _room(co, q):
+    if (
+        s.get("pending")
+        or co.c.get("instructions") not in (ATTACH_REV, DIAGNOSIS_REV, PROMPT_REV, ADAPTIVE_REV)
+        or not _room(co, q)
+    ):
         return False
     test = s["model"].get("test")
     branch = s.get("branch")
@@ -620,20 +706,54 @@ async def _attach(co, q, s):
     return extend(co, q, result["id"], extension)
 
 
+def _trial_scope(s, limit):
+    if not s.get("attempts"):
+        return s
+    candidates = []
+    for attempt in s["attempts"]:
+        scope = _scope(s, attempt)
+        sha = scope.get("deployed")
+        if s.get("pending"):
+            if sha and sha == s["test"].get("revision"):
+                return scope
+            continue
+        if not sha or sha in s.get("test_stops", {}) or "sha" in scope["disputed_fields"]:
+            continue
+        if scope.get("branch") and scope["branch"]["sha"] != sha:
+            continue
+        runs = _current(scope)
+        if sum(not t["supported"] for t in runs) >= limit:
+            continue
+        if runs and len(set(scope["mechanisms"]) & set(scope["alive"])) < 2:
+            continue
+        candidates.append(scope)
+    return min(candidates, key=lambda scope: len(scope["trials"]), default=None)
+
+
+def _stop_test(s, scope, reason):
+    if scope.get("scoped"):
+        s.setdefault("test_stops", {})[scope["deployed"]] = reason
+    else:
+        s["test_stop"] = reason
+
+
 async def _run(co, q, s):
     test = s["model"].get("test")
-    runs = _current(s)
+    if not test:
+        return False
+    scope = _trial_scope(s, co.cfg.get("experiment_passes", 2))
+    if not scope:
+        return False
+    runs = _current(scope)
     if (
-        not test
-        or s.get("test_stop")
-        or "sha" in s["disputed_fields"]
+        (not scope.get("scoped") and s.get("test_stop"))
+        or "sha" in scope["disputed_fields"]
         or sum(not t["supported"] for t in runs) >= co.cfg.get("experiment_passes", 2)
     ):
         return False
-    # Ask for a fresh test if the deployed revision was only found later.
-    candidates = set(s["mechanisms"])
+    candidates = set(scope["mechanisms"])
     if runs:
-        candidates.intersection_update(s["alive"])
+        candidates.intersection_update(scope["alive"])
     if len(candidates) < 2:
         return False
     try:
@@ -659,19 +779,20 @@ async def _run(co, q, s):
             + ("поиск завершён" if search.get("complete") else "поиск ограничен бюджетом"),
         )
         if not solution:
-            s["test_stop"] = (
+            reason = (
                 "В заданных ограничениях больше нет различающих входов"
                 if search.get("complete")
                 else "За отведённый бюджет различающий вход не найден. Поиск неполон."
             )
-            co.c.event(q["id"], s["test_stop"])
+            _stop_test(s, scope, reason)
+            co.c.event(q["id"], reason)
             return False
         if not s.get("pending"):
-            s["test"] = dict(test, revision=s["deployed"]) if s.get("deployed") else test
+            s["test"] = dict(test, revision=scope["deployed"]) if scope.get("deployed") else test
         test = s["test"]
-        if s.get("branch") and (
-            test.get("source") != s["branch"]["source"]
-            or test.get("revision") != s["branch"]["sha"]
+        if scope.get("branch") and (
+            test.get("source") != scope["branch"]["source"]
+            or test.get("revision") != scope["branch"]["sha"]
         ):
             raise ValueError("Нужна проверка условия на SHA исходной операции")
         raw = trial.build(test, solution)
@@ -698,6 +819,8 @@ async def _run(co, q, s):
         )
         entry = trial.record(test, solution, r, contour)
         entry["requested_sha"] = r["intent"]["source_version"]
+        entry["model_version"] = s["model_version"]
+        entry["requested_for"] = scope.get("attempt")
         entry["search"] = dict(search)
         s["trials"].append(entry)
         s["coverage"] = search_policy.ochiai(_current(s))
@@ -712,7 +835,7 @@ async def _run(co, q, s):
         return progress or bool(entry["supported"])
     except ValueError as exc:
         s.pop("pending", None)
-        s["test_stop"] = str(exc)
+        _stop_test(s, scope, str(exc))
         q["notes"].append(str(exc))
         co.c.event(q["id"], "Эксперимент недоступен · " + str(exc))
         return False
@@ -720,8 +843,12 @@ async def _run(co, q, s):
 
 def _automatic_reads(co, q, channel):
     """Discover additional read-only history tools whose arguments are known from the ticket."""
+    if getattr(co, "production", False):
+        return
     operation, attempt = q["operation"], q["attempt"]
     for name, source in co.sources.items():
+        if not source.get("auto_reads", True):
+            continue
         entry = co.catalog.get(name, {})
         tokens = words(name + "_" + source.get("description", ""))
         if source["kind"] in {"lookup", "history_files"} or (
@@ -742,10 +869,11 @@ def _automatic_reads(co, q, channel):
             schema = info["schema"]
             props = schema.get("properties", {})
             args = {}
+            names = provenance.argument_names(source)
             for key in props:
-                if key in {"operation", "operation_id", "operationId", "op"}:
+                if key in names["operation"]:
                     args[key] = operation
-                elif key in {"attempt", "attempt_id", "attemptId"}:
+                elif key in names["attempt"]:
                     args[key] = attempt
             if operation in args.values() and set(schema.get("required", [])) <= args.keys():
                 yield dict(source=name, action="call", tool=tool, arguments=args)
@@ -753,11 +881,17 @@ def _automatic_reads(co, q, channel):
 
 def _options(co, q, s):
     # Independence is based on the configured endpoint, not an LLM-provided label.
-    used = {_origin(co.sources[v["source"]]) for v in s["observed"].values()}
+    used = list(s["observed"].values())
     if s.get("binding"):
-        used.add(_origin(co.sources[s["binding"]["source"]]))
-    used.update(_origin(co.sources[p["source"]]) for p in s["probes"] if p["supported"])
-    excluded = {name for name, source in co.sources.items() if _origin(source) in used}
+        used.append(s["binding"])
+    used.extend(p for p in s["probes"] if p["supported"])
+
+    def available(job):
+        name = job["source"]
+        return name in co.sources and all(
+            provenance.independent(co.sources[name], job, co.sources[v["source"]], v) for v in used
+        )
+
     declared = list(s["model"]["probes"])
     outcome = s["model"].get("outcome_field")
     # A missing input abstains for that hypothesis only. Still test any known
@@ -771,7 +905,7 @@ def _options(co, q, s):
         declared = [dict(p, expected=expected) if p["field"] == outcome else p for p in declared]
         for channel in sorted(resolver.CHANNELS):
             for read in _automatic_reads(co, q, channel):
-                if read["source"] not in excluded:
+                if available(read):
                     declared.append(
                         dict(
                             read,
@@ -788,11 +922,15 @@ def _options(co, q, s):
             continue
         channels.add(p["channel"])
         for read in _automatic_reads(co, q, p["channel"]):
-            if read["source"] != p["source"] and read["source"] not in excluded:
+            if (read["source"], read.get("tool")) != (p["source"], p.get("tool")) and available(
+                read
+            ):
                 expanded.append(
                     dict(read, fact=p["fact"], channel=p["channel"], expected=p["expected"])
                 )
-    candidates = resolver.rank(expanded, s["alive"], excluded, history=s["probes"])
+    candidates = resolver.rank(
+        [p for p in expanded if available(p)], s["alive"], history=s["probes"]
+    )
     # An alias may rank ahead of the name used by a previous lookup. Prefer
     # the original name so the coordinator checks the existing receipt first.
     prior = {}
@@ -802,7 +940,10 @@ def _options(co, q, s):
                 continue
             intent = json.loads(row["intent"])
             source = intent["source"]
-            prior.setdefault((_origin(co.sources[source]), dump(intent["action"])), source)
+            prior.setdefault(
+                (provenance.origin(co.sources[source], intent["action"]), dump(intent["action"])),
+                source,
+            )
     for p in candidates:
         try:
             name, job, *_ = co.normalize(p)
@@ -810,7 +951,7 @@ def _options(co, q, s):
             continue
         # Aliases of the same endpoint cannot supply a fresh copy of the same
         # measurement. Keep accepting the old name-based keys on resume.
-        origin = _origin(co.sources[name])
+        origin = provenance.origin(co.sources[name], job)
         if prior.get((origin, dump(job)), name) != name:
             continue
         key = digest([origin, job, p["field"]])
@@ -820,6 +961,10 @@ def _options(co, q, s):
         if not co.history(name, job):
             continue
         args = job.get("query") or list(job.get("arguments", {}).values())
+        if s.get("scoped") and not re.search(
+            r"(?<![\w-])" + re.escape(q["attempt"]) + r"(?![\w-])", dump(args)
+        ):
+            continue
         if not re.search(r"(?<![\w-])" + re.escape(q["operation"]) + r"(?![\w-])", dump(args)):
             continue
         # The coordinator caches by source, job and version, independent of
@@ -853,10 +998,21 @@ def _bound_probe(co, q, p, receipt):
     return dict(receipt, intent=intent)
 
 
-async def _probe(co, q, s):
+def _probe_options(co, q, s):
+    if multi_attempt(q):
+        # Give each retry a first independent observation before retrying a failed read.
+        for attempt in sorted(s["attempts"], key=lambda a: len(s["attempts"][a]["probe_ids"])):
+            scoped = scoped_question(q, attempt)
+            yield from _probe_options(co, scoped, scoped["active"])
+        return
     if not q["operation"] or not q["attempt"] or (len(s["alive"]) == 1 and not s["conflict"]):
-        return False
+        return
     for key, p in _options(co, q, s):
+        yield key, p, q["attempt"], s["predictions"]
+
+
+async def _probe(co, q, s):
+    for key, p, attempt, predictions in _probe_options(co, q, s):
         co.c.event(
             q["id"], f"Ищу независимый факт · {p['source']} · {p['fact']} · пар {p['score']}"
         )
@@ -873,14 +1029,23 @@ async def _probe(co, q, s):
                 f"Прежнее чтение {receipts[0]['id']} без этого прогноза · ищу другой источник",
             )
             continue
-        assessment = resolver.assess(p, r, q["operation"], q["attempt"], s["predictions"])
+        source = co.sources[p["source"]]
+        parsed = provenance.normalized(r, source)
+        # Bind the original wire job, then parse only the alias-normalized event fields.
+        assessment = resolver.assess(
+            p, dict(parsed, intent=r["intent"]), q["operation"], attempt, predictions
+        )
         if any(v["id"] == r["id"] and v["field"] == p["field"] for v in s["probes"]):
             s["skipped"].append(key)
             continue
         s["probes"].append(
             {
                 "key": key,
+                "attempt": attempt,
+                "operation": q["operation"],
+                "model_version": s["model_version"],
                 "id": r["id"],
+                **({"tool": p["tool"]} if p.get("tool") else {}),
                 "source": p["source"],
                 "channel": p["channel"],
                 "fact": p["fact"],
@@ -905,7 +1070,7 @@ async def _probe(co, q, s):
                 f"осталось версий {len(s['alive'])}" if supported else "однозначного совпадения нет"
             ),
         )
-        return progress or bool(supported) or next(_options(co, q, s), None) is not None
+        return progress or bool(supported) or next(_probe_options(co, q, s), None) is not None
     return False
 
 
@@ -936,6 +1101,8 @@ def check_conclusion(q, decision):
     s = q.get("active")
     if not s or decision.get("kind") not in ("incident", "trace"):
         return
+    if multi_attempt(q):
+        raise ValueError("Для каждой попытки требуются отдельные доказательства")
     if s["conflict"] or len(s["alive"]) != 1 or decision.get("hypothesis_id") != s["alive"][0]:
         raise ValueError(
             "Нужна одна версия, различённая независимым наблюдением, и её hypothesis_id"
@@ -946,6 +1113,8 @@ def check_conclusion(q, decision):
 
 def missing(q):
     s = q["active"]
+    if multi_attempt(q):
+        return f"{s['missing'].rstrip('.')} · операция {q['operation']}."
     if not q["operation"] or not q["attempt"]:
         return "Запись, связывающая идентификатор из жалобы с конкретной операцией и попыткой."
     return f"{s['missing'].rstrip('.')} · операция {q['operation']}, попытка {q['attempt']}."
@@ -958,21 +1127,42 @@ def check_history(co, q, receipt, sha, decision):
     source = receipt["intent"]["source"]
     if s.get("branch") and s["branch"]["sha"] != sha:
         raise ValueError("Условие ещё не проверено на SHA исходной попытки")
-    if not operation or not attempt or resolver.observe(receipt, operation, attempt, "sha") != sha:
-        raise ValueError("Нужен явный SHA в записи исходной операции и попытки")
+    history_source = co.sources[source]
+    service = s.get("target_service")
+    code_id = decision.get("code", {}).get("id")
+    if code_id:
+        for row in co.c.rows(q["id"]):
+            if row["id"] == code_id:
+                repo = json.loads(row["intent"])["source"]
+                if co.sources[repo]["kind"] == "git" or co.sources[repo].get("service"):
+                    service = co.sources[repo].get("service", repo)
+                break
+    if s.get("deployed", sha) != sha or not provenance.matches_history(
+        receipt,
+        history_source,
+        operation,
+        attempt,
+        sha,
+        service,
+        quote=decision.get("history", {}).get("quote"),
+    ):
+        raise ValueError("Нужен явный SHA обработчика в записи исходной операции и попытки")
     witnesses = [p for p in s["probes"] if decision["hypothesis_id"] in p["supported"]]
     if decision["kind"] == "incident" and not any(
-        _origin(co.sources[p["source"]]) != _origin(co.sources[source]) for p in witnesses
+        provenance.independent(
+            co.sources[p["source"]], p, history_source, receipt["intent"]["action"]
+        )
+        for p in witnesses
     ):
         raise ValueError("История попытки и независимое подтверждение получены из одного источника")
     if decision["kind"] == "trace" and not any(p["id"] == receipt["id"] for p in witnesses):
         raise ValueError("Нужна различающая запись источника, связанная с прогнозом")
     if (
         decision["kind"] == "incident"
-        and s["trials"]
+        and (s["trials"] or s.get("recheck_trials") or s.get("scoped"))
         and not any(
             t["id"] == decision["evidence"] and decision["hypothesis_id"] in t["supported"]
-            for t in s["trials"]
+            for t in _current(s)
         )
     ):
         raise ValueError("Укажите успешный эксперимент, совместимый с названной версией")
@@ -986,6 +1176,25 @@ def narrative(q):
     if not s:
         return []
     lines = []
+    if s.get("model_version", 1) > 1:
+        lines.append(f"Версия модели {s['model_version']}. Прежние прогнозы сохранены в журнале.")
+    if s.get("recheck_trials"):
+        lines.append(
+            "После расширения входов нужны новые проверки вместо "
+            + ", ".join(s["recheck_trials"])
+            + "."
+        )
+    for attempt, row in s.get("attempts", {}).items():
+        facts = ", ".join(
+            f"{key}={dump(v['value'])} ({v['id']})" for key, v in row["observed"].items()
+        )
+        versions = ", ".join(f"{k or 'обработчик'} {v}" for k, v in row["versions"].items())
+        status = (
+            "противоречие" if row["conflict"] else "возможные версии " + ", ".join(row["alive"])
+        )
+        lines.append(
+            " · ".join(filter(None, [f"Попытка {attempt}", facts, versions, status])) + "."
+        )
     if branch := s.get("branch"):
         lines.append(
             f"Строка с проверяемым условием · {branch['path']}:{branch['line']} "
@@ -1010,7 +1219,7 @@ def narrative(q):
             + ", ".join(f"{key}={dump(v['value'])} ({v['id']})" for key, v in s["observed"].items())
             + "."
         )
-    if s["unknown"]:
+    if s["unknown"] and not s.get("attempts"):
         lines.append("Не установлены значения полей " + ", ".join(s["unknown"]) + ".")
     for h in s["model"]["hypotheses"]:
         if s["conflict"] or h["id"] in s["alive"]:
@@ -1037,7 +1246,8 @@ def narrative(q):
             if p["value"] is not None
             else "нет однозначного значения"
         )
-        lines.append(f"{p['source']} ({p['id']}) · {p['fact']} · {outcome}.")
+        prefix = f"Попытка {p['attempt']} · " if p.get("attempt") else ""
+        lines.append(prefix + f"{p['source']} ({p['id']}) · {p['fact']} · {outcome}.")
     if s["conflict"]:
         lines.append(
             "Есть противоречие между наблюдениями и прогнозами. Однозначный вывод невозможен."

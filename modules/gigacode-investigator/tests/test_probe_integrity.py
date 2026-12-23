@@ -26,6 +26,7 @@ def rule(name, field, yes, no):
 class ProbeIntegrity(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         co = self.co = Coordinator.__new__(Coordinator)
+        co.production = False  # Synthetic incident and test records share a deployment.
         self.rows, self.receipts = [], {}
         co.c = Mock(deadline=time.time() + 60)
         co.c.rows.side_effect = lambda _: self.rows

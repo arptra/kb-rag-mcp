@@ -1,0 +1,435 @@
+[
+  {
+    "ticket": "Хотела внести девять тысяч в счёт досрочного погашения. Пока висела страница в браузере, подтвердила то же самое на телефоне. Теперь в выписке две одинаковые суммы. Это точно не одна заявка?",
+    "events": [
+      {
+        "operationId": "DP-481",
+        "attemptId": "01",
+        "service": "repay-api",
+        "channel": "WEB",
+        "requestId": "web-b61",
+        "confirmationId": "cf-011",
+        "initiator": "customer",
+        "amount": 9000,
+        "postingId": "gl-542",
+        "status": "posted"
+      },
+      {
+        "operationId": "DP-481",
+        "attemptId": "02",
+        "service": "repay-api",
+        "channel": "MOBILE",
+        "requestId": "mob-g35",
+        "confirmationId": "cf-019",
+        "initiator": "customer",
+        "amount": 9000,
+        "postingId": "gl-558",
+        "status": "posted"
+      }
+    ],
+    "expected": [
+      "double_request"
+    ],
+    "exclude": [
+      "projection"
+    ]
+  },
+  {
+    "ticket": "Нажал оплатить один раз. В счёт кредита одновременно ушли два взноса, а остаться должен был один.",
+    "events": [
+      {
+        "operationId": "PM-282",
+        "attemptId": "a",
+        "service": "loan-postings",
+        "requestId": "rq-419",
+        "idempotencyKey": "monthly-912",
+        "transactionId": "tx-611",
+        "worker": "n1",
+        "dedupReadAt": "08:01:02.113",
+        "dedupFound": false,
+        "commitTime": "08:01:02.221",
+        "postingId": "p-1",
+        "status": "posted"
+      },
+      {
+        "operationId": "PM-282",
+        "attemptId": "b",
+        "service": "loan-postings",
+        "requestId": "rq-419",
+        "idempotencyKey": "monthly-912",
+        "transactionId": "tx-612",
+        "worker": "n2",
+        "dedupReadAt": "08:01:02.126",
+        "dedupFound": false,
+        "commitTime": "08:01:02.232",
+        "postingId": "p-2",
+        "status": "posted"
+      }
+    ],
+    "expected": [
+      "dedup_race"
+    ],
+    "exclude": [
+      "projection"
+    ]
+  },
+  {
+    "ticket": "Утром пришло сообщение об оплате страховки. Вечером деньги снова лежали на карте, а полис помечен как неоплаченный. Куда делась оплата?",
+    "events": [
+      {
+        "operationId": "INS-47",
+        "attemptId": "1",
+        "service": "card-books",
+        "postingId": "jp-185",
+        "direction": "debit",
+        "amount": 3400,
+        "status": "posted",
+        "occurredAt": "07:42:11"
+      },
+      {
+        "operationId": "INS-47",
+        "attemptId": "1",
+        "service": "card-books",
+        "postingId": "jp-202",
+        "direction": "credit",
+        "amount": 3400,
+        "reversalOf": "jp-185",
+        "status": "compensated",
+        "occurredAt": "19:02:15"
+      }
+    ],
+    "expected": [
+      "reversal"
+    ]
+  },
+  {
+    "ticket": "Справку о погашении подписали утром, а в разделе документов до сих пор пусто. Когда она появится?",
+    "events": [
+      {
+        "operationId": "CRT-999",
+        "attemptId": "A",
+        "service": "certificate",
+        "certificateId": "doc-101",
+        "commitTime": "08:32:11",
+        "status": "signed"
+      },
+      {
+        "operationId": "CRT-999",
+        "attemptId": "A",
+        "service": "event-relay",
+        "eventId": "ev-101",
+        "outboxId": "box-44",
+        "status": "unsent",
+        "publishCount": 0,
+        "ageSec": 30281,
+        "oldestUnsentSec": 31168
+      }
+    ],
+    "expected": [
+      "outbox"
+    ]
+  },
+  {
+    "ticket": "Поменяла способ внесения платежей на автоматический. Подтверждение получила, но в графике по-прежнему написано, что я должна платить вручную.",
+    "events": [
+      {
+        "operationId": "AUTO-72",
+        "attemptId": "a",
+        "service": "preferences",
+        "eventId": "evt-958",
+        "offset": 9393,
+        "status": "sent",
+        "ack": true
+      },
+      {
+        "operationId": "AUTO-72",
+        "attemptId": "a",
+        "service": "schedule-projection",
+        "eventId": "evt-958",
+        "offset": 9393,
+        "status": "dlq",
+        "errorCode": "UNSUPPORTED_SCHEMA_V7",
+        "handlerApplied": false
+      }
+    ],
+    "expected": [
+      "consumer"
+    ]
+  },
+  {
+    "ticket": "За один день сняли две комиссии за одну и ту же услугу. Я её подключил только раз, подтверждение тоже одно.",
+    "events": [
+      {
+        "operationId": "FEE-930",
+        "attemptId": "r1",
+        "service": "fee-writer",
+        "eventId": "e-112",
+        "partition": 8,
+        "offset": 5325,
+        "deliveryCount": 1,
+        "idempotencyKey": "fee-e112-1",
+        "postingId": "book-881",
+        "status": "posted",
+        "ack": false
+      },
+      {
+        "operationId": "FEE-930",
+        "attemptId": "r2",
+        "service": "fee-writer",
+        "eventId": "e-112",
+        "partition": 8,
+        "offset": 5325,
+        "deliveryCount": 2,
+        "idempotencyKey": "fee-e112-2",
+        "postingId": "book-882",
+        "status": "posted",
+        "ack": true
+      }
+    ],
+    "expected": [
+      "redelivery",
+      "dedup_key"
+    ],
+    "exclude": [
+      "projection"
+    ]
+  },
+  {
+    "ticket": "Банкомат выдал чек о принятой заявке на изменение даты платежа, но дата осталась прежней. Почему заявку не сохранили?",
+    "events": [
+      {
+        "operationId": "CAL-611",
+        "attemptId": "01",
+        "service": "loan-calendar",
+        "sequence": 1,
+        "transactionId": "unit-30",
+        "state": "processing",
+        "stagedDay": 21
+      },
+      {
+        "operationId": "CAL-611",
+        "attemptId": "01",
+        "service": "loan-calendar",
+        "sequence": 2,
+        "transactionId": "unit-30",
+        "state": "rolled_back",
+        "errorCode": "TX_CONFLICT",
+        "committedDay": 13
+      }
+    ],
+    "expected": [
+      "rollback"
+    ]
+  },
+  {
+    "ticket": "Сначала видел в приложении, что перевод выполнен. Через несколько минут он снова оказался в обработке, хотя адресат уже получил деньги.",
+    "events": [
+      {
+        "operationId": "P2P-078",
+        "attemptId": "pay",
+        "service": "transfer-view",
+        "eventId": "status-17",
+        "version": 17,
+        "sequence": 401,
+        "state": "posted",
+        "appliedAt": "18:00:01"
+      },
+      {
+        "operationId": "P2P-078",
+        "attemptId": "pay",
+        "service": "transfer-view",
+        "eventId": "status-16",
+        "version": 16,
+        "sequence": 402,
+        "state": "processing",
+        "appliedAt": "18:00:49"
+      }
+    ],
+    "expected": [
+      "ordering"
+    ]
+  },
+  {
+    "ticket": "Пересчитал начисления за три дня по выписке. Если сложить каждую дневную сумму, получается на копейку больше, чем банк записал за все три дня. Откуда копейка?",
+    "events": [
+      {
+        "operationId": "INT-832",
+        "attemptId": "cycle-9",
+        "service": "interest-engine",
+        "rawDaily": "14.126",
+        "dayCount": 3,
+        "scale": 2,
+        "roundingMode": "HALF_UP",
+        "aggregateBeforeRound": "42.378",
+        "bookedAmount": "42.38"
+      },
+      {
+        "operationId": "INT-832",
+        "attemptId": "cycle-9",
+        "service": "statement",
+        "displayDaily": "14.13",
+        "dayCount": 3,
+        "displaySum": "42.39",
+        "scale": 2
+      }
+    ],
+    "expected": [
+      "rounding"
+    ]
+  },
+  {
+    "ticket": "В последний день месяца внёс деньги до полуночи. Почему в июньской выписке их нет, а в июльской есть?",
+    "events": [
+      {
+        "operationId": "BND-724",
+        "attemptId": "a",
+        "service": "cash-office",
+        "receivedAt": "2026-06-30T23:41:52+05:00",
+        "cutoffLocal": "23:30:00",
+        "businessDate": "2026-07-01",
+        "effectiveDate": "2026-07-01",
+        "timezone": "Asia/Yekaterinburg",
+        "status": "posted"
+      }
+    ],
+    "expected": [
+      "period"
+    ]
+  },
+  {
+    "ticket": "По одной карте через сайт вижу доступный лимит сто тысяч, а через приложение только пятьдесят. Обе проверки сделал подряд.",
+    "events": [
+      {
+        "operationId": "LMT-407",
+        "attemptId": "desk",
+        "service": "card-rules",
+        "profile": "web",
+        "ruleVersion": "limit-v18",
+        "featureFlag": "limitV2",
+        "flagValue": true,
+        "available": 100000,
+        "stateVersion": 43
+      },
+      {
+        "operationId": "LMT-407",
+        "attemptId": "phone",
+        "service": "card-rules",
+        "profile": "mobile",
+        "ruleVersion": "limit-v17",
+        "featureFlag": "limitV2",
+        "flagValue": false,
+        "available": 50000,
+        "stateVersion": 43
+      }
+    ],
+    "expected": [
+      "config"
+    ]
+  },
+  {
+    "ticket": "При оплате задолженности по кредитке открывается форма погашения ипотеки. У меня нет ипотеки. Почему меня туда отправляют?",
+    "events": [
+      {
+        "operationId": "NAV-330",
+        "attemptId": "s1",
+        "service": "payment-entry",
+        "operationType": "CREDIT_CARD_DUE",
+        "productType": "CARD",
+        "expectedHandler": "CardRepayFlow",
+        "handler": "MortgageFlow",
+        "matchedRoute": "fallback",
+        "routeRule": "legacy-77"
+      }
+    ],
+    "expected": [
+      "routing"
+    ]
+  },
+  {
+    "ticket": "При подтверждении перевода ровно через полминуты появляется ошибка. Поддержка получателя говорит, что их банк всё-таки ответил.",
+    "events": [
+      {
+        "operationId": "EXT-68",
+        "attemptId": "01",
+        "service": "transfers",
+        "traceId": "t-552",
+        "dependency": "recipient-check",
+        "deadlineMs": 30000,
+        "durationMs": 30001,
+        "timeout": true,
+        "status": "timed_out"
+      },
+      {
+        "operationId": "EXT-68",
+        "attemptId": "01",
+        "service": "recipient-check",
+        "traceId": "t-552",
+        "durationMs": 31520,
+        "responseCode": 200,
+        "clientDisconnected": true
+      }
+    ],
+    "expected": [
+      "deadline"
+    ]
+  },
+  {
+    "ticket": "На двух моих картах разный рисунок. Могу ли заказать одинаковый дизайн после перевыпуска?",
+    "exclude": [
+      "posting_retry",
+      "redelivery",
+      "dedup_race",
+      "double_request",
+      "reversal"
+    ]
+  },
+  {
+    "ticket": "Сохранил чек к уже погашенному кредиту. Можно ли получить тот же файл на английском для консульства?",
+    "events": [
+      {
+        "operationId": "DOC-46",
+        "attemptId": "A",
+        "service": "receipts",
+        "language": "ru",
+        "status": "downloaded",
+        "downloadCount": 1
+      }
+    ],
+    "exclude": [
+      "rollback",
+      "outbox",
+      "rounding",
+      "dedup_key"
+    ]
+  },
+  {
+    "ticket": "В этом месяце у меня два разных договора на одну сумму. Я сам оплатил каждый. Хочу узнать, можно ли объединить их в один договор.",
+    "events": [
+      {
+        "operationId": "L1-057",
+        "attemptId": "1",
+        "service": "bookings",
+        "loanId": "LN-118",
+        "postingId": "p-281",
+        "amount": 7300,
+        "status": "posted"
+      },
+      {
+        "operationId": "L2-053",
+        "attemptId": "1",
+        "service": "bookings",
+        "loanId": "LN-229",
+        "postingId": "p-312",
+        "amount": 7300,
+        "status": "posted"
+      }
+    ],
+    "exclude": [
+      "dedup_race",
+      "redelivery",
+      "dedup_key",
+      "projection",
+      "posting_retry"
+    ]
+  }
+]

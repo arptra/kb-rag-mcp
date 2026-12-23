@@ -1,6 +1,7 @@
-"""Extract simple boundaries from versioned Git reads without executing source."""
+"""Extract typed Java and simple lexical boundaries from versioned Git reads without executing source."""
 
 import ast
+import copy
 import re
 
 from .common import digest
@@ -68,6 +69,45 @@ def _guard(path, text):
     return {"op": _OP[type(node.ops[0])], "args": args}
 
 
+def _boundaries(tree, path=()):
+    if not isinstance(tree, dict):
+        return
+    op, args = tree["op"], tree["args"]
+    if op in _RIVAL and args[0] != args[1] and any(isinstance(v, str) for v in args):
+        yield path, _RIVAL[op]
+    elif op in ("and", "or", "not"):
+        for i, sub in enumerate(args):
+            yield from _boundaries(sub, (*path, i))
+
+
+def _conditions(row):
+    """Only import trees whose full source span is visible in the pinned receipt."""
+    path = row["action"].get("path")
+    lines = {}
+    for line in row["out"].splitlines():
+        hit = re.fullmatch(r"(.+?):([1-9]\d{0,8}): (.{1,479})", line)
+        if hit and hit[1] == path:
+            lines[int(hit[2])] = hit[3]
+    if path and path.endswith(".java") and row.get("java_status", "").startswith("javac:"):
+        # An unsupported Java expression, a string or a comment must not be
+        # reinterpreted by the lexical fallback after structural inspection.
+        for item in row.get("java_guards", []):
+            first, last = item["line"], item["end"]
+            if last - first >= 40 or not all(n in lines for n in range(first, last + 1)):
+                continue
+            expr = " ".join(lines[n].strip() for n in range(first, last + 1))
+            if "[скрыто]" not in expr and len(expr) <= 1500:
+                yield first, expr, item["when"]
+        return
+    for number, line in lines.items():
+        try:
+            when = _guard(path, line)
+        except (SyntaxError, TypeError, RecursionError, ValueError):
+            continue
+        if when:
+            yield number, line.strip(), when
+
+
 def mine(evidence, qid):
     guards = {}
     for row in evidence:
@@ -82,29 +122,61 @@ def mine(evidence, qid):
             or job.get("action") != "read"
         ):
             continue
-        for line in row["out"].splitlines():
-            hit = re.fullmatch(r"(.+?):([1-9]\d{0,8}): (.{1,479})", line)
-            if not hit or hit[1] != job.get("path"):
+        path = job.get("path")
+        for number, expr, when in _conditions(row):
+            mutations = list(_boundaries(when))
+            if not mutations:
                 continue
-            try:
-                when = _guard(hit[1], hit[3])
-            except (SyntaxError, TypeError, RecursionError, ValueError):
-                continue
-            if not when:
-                continue
-            key = "G" + digest([row["source"], sha, hit[1], hit[2], when])[:16]
+            key = "G" + digest([row["source"], sha, path, str(number), when])[:16]
             guards[key] = dict(
                 id=key,
                 source=row["source"],
-                path=hit[1],
-                line=int(hit[2]),
+                path=path,
+                line=number,
                 sha=sha,
                 evidence=row["id"],
-                expression=hit[3].strip(),
+                expression=expr,
                 when=when,
-                rival=_RIVAL[when["op"]],
+                rival=mutations[0][1],
+                boundaries=len(mutations),
             )
     return list(guards.values())
+
+
+def _bind(tree, domains, bindings):
+    """Infer finite domains for literals and flags while preserving the original tree."""
+    names = set()
+    inferred = {}
+
+    def visit(value, op=None, siblings=()):
+        if isinstance(value, dict):
+            args = [visit(v, value["op"], value["args"]) for v in value["args"]]
+            if value["op"] in _RIVAL and args[0] == args[1]:
+                raise ValueError("Одна переменная подставлена в обе части сравнения")
+            return dict(op=value["op"], args=args)
+        if not isinstance(value, str):
+            return value
+        key = value[1:]
+        names.add(key)
+        name = bindings.get(key, key)
+        if not isinstance(name, str):
+            raise ValueError("Нужно имя переменной")
+        if name not in domains:
+            literal = next((v for v in siblings if type(v) is int), None)
+            if op in ("and", "or", "not") or any(type(v) is bool for v in siblings):
+                inferred[name] = [False, True]
+            elif literal is not None:
+                values = inferred.setdefault(name, [])
+                for number in (literal - 1, literal, literal + 1):
+                    if number not in values:
+                        values.append(number)
+        return "$" + name
+
+    result = visit(tree)
+    if not bindings.keys() <= names:
+        raise ValueError("Укажите соответствие переменных кода и модели")
+    domains.update(inferred)
+    return result
 
 
 def apply(model, guards):
@@ -121,24 +193,11 @@ def apply(model, guards):
         raise ValueError("Нужно условие из прочитанного файла на известной ревизии")
     bind = spec.get("bind", {})
     domains = model.setdefault("domains", {})
-    original = guard["when"]["args"]
-    names = {arg[1:] for arg in original if isinstance(arg, str)}
-    if not isinstance(bind, dict) or not bind.keys() <= names or not isinstance(domains, dict):
+    if not isinstance(bind, dict) or not isinstance(domains, dict):
         raise ValueError("Укажите соответствие переменных кода и модели")
-    args = []
-    for arg in original:
-        if isinstance(arg, str):
-            name = bind.get(arg[1:], arg[1:])
-            if not isinstance(name, str):
-                raise ValueError("Нужно имя переменной")
-            other = next((a for a in original if type(a) is int), None)
-            if name not in domains and other is not None:
-                domains[name] = [other - 1, other, other + 1]
-            args.append("$" + name)
-        else:
-            args.append(arg)
+    original = _bind(guard["when"], domains, bind)
     hypotheses = model.setdefault("hypotheses", [])
-    if not isinstance(hypotheses, list) or args[0] == args[1]:
+    if not isinstance(hypotheses, list):
         raise ValueError("Проверьте список версий и привязку входов")
     test = model.get("test")
     if test is not None:
@@ -148,17 +207,26 @@ def apply(model, guards):
             or test.setdefault("revision", guard["sha"]) != guard["sha"]
         ):
             raise ValueError("Тест и условие должны относиться к одному репозиторию и SHA")
-    for hid, op, label in (
-        ("observed_branch", guard["when"]["op"], "Сравнение в исходном коде"),
-        ("rival_branch", guard["rival"], "Альтернативная граница сравнения"),
-    ):
+
+    def append(hid, expr, label):
         hypotheses.append(
             {
                 "id": hid,
-                "when": dict(op=op, args=args),
-                "description": f"{label} {args[0]} {op} {args[1]}",
+                "when": expr,
+                "description": label[:400],
                 "then": spec.get("then"),
                 "else": spec.get("else"),
             }
         )
+
+    append("observed_branch", original, "Условие в исходном коде " + guard["expression"])
+    for index, (path, rival) in enumerate(_boundaries(original), start=1):
+        variant = copy.deepcopy(original)
+        clause = variant
+        for part in path:
+            clause = clause["args"][part]
+        clause["op"] = rival
+        name = "rival_branch" if index == 1 else f"rival_branch_{index}"
+        left, right = clause["args"]
+        append(name, variant, f"Альтернативная граница {index}: {left} {rival} {right}")
     return guard

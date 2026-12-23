@@ -13,7 +13,12 @@ from .store import Case
 
 
 def scope(cfg):
-    return digest(cfg["sources"])
+    return digest(
+        [
+            cfg.get("data_mode", "production"),
+            {k: v for k, v in cfg["sources"].items() if not v.get("attachment")},
+        ]
+    )
 
 
 def features(quote, concepts):
@@ -239,6 +244,7 @@ def load_experience(home, cfg, current=None):
                     "rule",
                     "incident",
                     "trace",
+                    "attempts",
                     "partial",
                     "component",
                 }:
@@ -273,7 +279,7 @@ def _statistics(rows):
         weight = sim**2 * math.log2(1 + counts[key]) / counts[key]
         total += weight
         similarity_sum += sim * weight
-        if row["outcome"] in {"rule", "incident", "trace"}:
+        if row["outcome"] in {"rule", "incident", "trace", "attempts"}:
             successful += weight
         elif row["outcome"] == "component":
             successful += 0.5 * weight
@@ -290,7 +296,7 @@ def _rank(matches):
     ranked = []
     for (goal, steps), rows in groups.items():
         count = len(rows)
-        wins = sum(row["outcome"] in {"rule", "incident", "trace"} for _, row in rows)
+        wins = sum(row["outcome"] in {"rule", "incident", "trace", "attempts"} for _, row in rows)
         local = sum(row["outcome"] == "component" for _, row in rows)
         failed = sorted({step for _, row in rows for step in row["failures"]})
         avg = sum(row["seconds"] for _, row in rows) / count

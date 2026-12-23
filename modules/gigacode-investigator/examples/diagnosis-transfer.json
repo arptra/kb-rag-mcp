@@ -1,0 +1,70 @@
+[
+  {
+    "ticket": "За ипотеку в один день ушло два взноса. В девять утра я подтвердил перевод с телефона, а вечером сработал автоплатёж. Откуда второе списание?",
+    "events": [
+      {"op":"PAY-01","attempt":"A1","service":"debit","requestId":"WEB-71","channel":"MOBILE","confirmed":true,"postingId":"LED-801","amount":42100},
+      {"op":"PAY-01","attempt":"A2","service":"debit","requestId":"AUTO-72","channel":"AUTOPAY","confirmed":true,"postingId":"LED-802","amount":42100}
+    ],
+    "expected":["double_request"],
+    "exclude":["projection"]
+  },
+  {
+    "ticket": "В банкомате вылезло «время ожидания истекло», одну квитанцию я получил, но в выписке два списания по 7300 за один платёж.",
+    "events": [
+      {"op":"PAY-02","attempt":"T1","requestId":"ATM-40","timeout":true,"retryCount":0,"idempotencyKey":"K-18","postingId":"LED-811"},
+      {"op":"PAY-02","attempt":"T2","requestId":"ATM-40","timeout":false,"retryCount":1,"idempotencyKey":"K-19","postingId":"LED-812"}
+    ],
+    "expected":["retry","dedup_key"],
+    "exclude":["projection","double_request"]
+  },
+  {
+    "ticket": "Задолженность обнулилась, а через минуту тот же кредит снова стал просроченным. Последними применили более старые сведения.",
+    "events": [
+      {"op":"LOAN-03","attempt":"A1","service":"arrears","eventId":"E410","sequence":410,"processedAt":"10:05:00","state":"CLOSED"},
+      {"op":"LOAN-03","attempt":"A1","service":"arrears","eventId":"E409","sequence":409,"processedAt":"10:06:00","state":"OVERDUE"}
+    ],
+    "expected":["ordering"]
+  },
+  {
+    "ticket": "Досрочное погашение сначала одобрили. Через секунду банк отменил подтверждение, сумма осталась на текущем счёте.",
+    "events": [
+      {"op":"EARLY-04","attempt":"A1","service":"repay","step":"authorization","status":"APPROVED"},
+      {"op":"EARLY-04","attempt":"A1","service":"repay","step":"settlement","transactionStatus":"ROLLED_BACK","rollback":true,"commit":false}
+    ],
+    "expected":["rollback"]
+  },
+  {
+    "ticket": "Ставка при переоформлении в отделении выше, чем на проверочном стенде с той же анкетой. Правило меняли вчера, сегодня сравнили параметры обеих сред.",
+    "events": [
+      {"op":"RATE-05","attempt":"A1","service":"pricing","environment":"office","inputId":"Q-88","configVersion":"r17","rate":19.2},
+      {"op":"RATE-05","attempt":"A2","service":"pricing","environment":"qa","inputId":"Q-88","configVersion":"r18","rate":17.4}
+    ],
+    "expected":["config"]
+  },
+  {
+    "ticket": "Страховку оплатил, а полис так и не активирован. Брокер подтвердил публикацию сразу, принимающая система отправила запись в очередь ошибок.",
+    "events": [
+      {"op":"POL-06","attempt":"A1","service":"insurer","eventId":"EV-93","outboxStatus":"SENT","createdAt":"11:37:01","publishedAt":"11:37:01","brokerAck":true},
+      {"op":"POL-06","attempt":"A1","service":"policy","eventId":"EV-93","consumerStatus":"DEAD_LETTER","applied":false,"errorCode":"SCHEMA_MISMATCH"}
+    ],
+    "expected":["consumer"],
+    "exclude":["outbox"]
+  },
+  {
+    "ticket": "После перезапуска очереди одну комиссию за выпуск карты удержали повторно. Номер сообщения и позиция в журнале совпадают, проводки разные.",
+    "events": [
+      {"op":"CARD-07","attempt":"A1","service":"fees","eventId":"CARD-FEE-91","partition":3,"offset":508,"deliveryCount":1,"postingId":"D-33"},
+      {"op":"CARD-07","attempt":"A2","service":"fees","eventId":"CARD-FEE-91","partition":3,"offset":508,"deliveryCount":2,"postingId":"D-34"}
+    ],
+    "expected":["redelivery"],
+    "exclude":["projection"]
+  },
+  {
+    "ticket": "Нашёл два списания по 890 рублей. У меня две карты и два разных договора. Не помню, по какому из них оспариваю платёж.",
+    "events": [
+      {"op":"P-81","attempt":"A1","contractId":"D-81","amount":890,"eventId":"E-81","postingId":"D-910","idempotencyKey":"KEY-81"},
+      {"op":"P-82","attempt":"A1","contractId":"D-82","amount":890,"eventId":"E-82","postingId":"D-920","idempotencyKey":"KEY-82"}
+    ],
+    "exclude":["redelivery","dedup_key","dedup_race","posting_retry"]
+  }
+]

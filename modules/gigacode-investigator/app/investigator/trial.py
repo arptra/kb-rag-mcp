@@ -55,7 +55,7 @@ def _fixture(template, solution):
     return data
 
 
-def build(test, solution):
+def build(test, solution, *, artifact_prefix=""):
     """Construct data only. Coordinator.normalize still enforces the configured check list."""
     if not isinstance(test, dict) or set(test) - {
         "source",
@@ -88,7 +88,8 @@ def build(test, solution):
         "input": _fixture(test.get("input"), solution),
         "hypotheses": [by_outcome[value] for value in pair],
         "predictions": [f"{result}={value}" for value in pair],
-        "artifact": "Сравнение прогноза и результата на двух входах "
+        "artifact": artifact_prefix
+        + "Сравнение прогноза и результата на двух входах "
         + digest([solution, control, result]),
     }
     if "revision" in test:
@@ -144,9 +145,9 @@ def _parse(out, fields):
     return events, [v[0] if len(v) == 1 else None for v in values.values()]
 
 
-def record(test, solution, receipt, contour):
+def record(test, solution, receipt, contour, *, artifact_prefix=""):
     """Keep observed outcome and provenance distinct from the synthetic assignments."""
-    raw = build(test, solution)
+    raw = build(test, solution, artifact_prefix=artifact_prefix)
     r = receipt if isinstance(receipt, dict) else {}
     intent = r["intent"] if isinstance(r.get("intent"), dict) else {}
     job = intent["action"] if isinstance(intent.get("action"), dict) else {}

@@ -40,6 +40,7 @@ verdict.evidence и подтверждение истории, когда они
 }
 
 LEVELS = {
+    "attempts": "Проверены результаты нескольких попыток одной операции",
     "incident": "Причина подтверждена для этой операции",
     "trace": "Причина подтверждена по истории операции",
     "rule": "Правило подтверждено",
@@ -130,17 +131,21 @@ def documents(objects):
     return rows
 
 
-def terminology(source, question, initial, timeout, cache):
+def terminology(source, question, initial, timeout, cache, *, scope=None):
     # Only search words, no raw case, SQL, dossier, trace or code payload.
     phrase = " ".join((question["quote"], initial, question.get("expected", "")))
     words = re.findall(r"(?u)\b[^\W\d_]{4,}\b", phrase)
     query = " ".join(dict.fromkeys(w.lower() for w in words if not w.isupper()))[:180]
+    if source.get("_production"):
+        query = initial
     if not query:
         raise ValueError("Нет поисковых слов для сверки терминов с corp-kb")
     if query in cache:
         return cache[query]
 
     def read(tool, args):
+        if scope and scope.contains(args):
+            raise ValueError("Параметры запроса к БЗ содержат реквизиты обращения")
         r = mcp_request(
             source, {"action": "call", "tool": tool, "arguments": args, "report": True}, timeout
         )
@@ -170,6 +175,9 @@ def terminology(source, question, initial, timeout, cache):
 def case_facts(case, q, verdict):
     primary = {verdict.get("evidence")}
     primary.update(v["id"] for v in verdict.values() if isinstance(v, dict) and "id" in v)
+    for part in verdict.get("attempts", []):
+        primary.add(part["evidence"])
+        primary.update(v["id"] for v in part.values() if isinstance(v, dict) and "id" in v)
     rows = []
     for row in case.rows(q["id"]):
         if row["kind"] in MODEL_ROLES | {"discover", "describe", "clone"} or not row["result"]:
@@ -305,12 +313,18 @@ def generate(case, cfg):
     if case.get("status") != "готово" or not case.questions():
         raise ValueError("Для отчёта нужно завершённое дело с вопросами")
     source = kb_source(cfg)
+    from .boundary import Scope
+
+    scope = Scope(case) if case.get("config", {}).get("data_mode") != "test" else None
+    if scope:
+        source = dict(source, _production=True)
     cli = report_cli(cfg)
     sections = []
     cache = {}
     for q in case.questions():
         print(f"{q['id']} · Сверяю термины с MCP {source['server']}", flush=True)
-        kb = terminology(source, q, case.get("initial_query", ""), cfg["timeout"], cache)
+        query = scope.initial(q["quote"]) if scope else case.get("initial_query", "")
+        kb = terminology(source, q, query, cfg["timeout"], cache, scope=scope)
         verdict = q["decision"] or q.get("local") or q.get("implementation") or {"kind": "partial"}
         level = LEVELS[verdict["kind"]]
         context = {
@@ -332,7 +346,7 @@ def generate(case, cfg):
                 confirmed=bool(q["decision"]),
                 kb=kb,
                 experiment_results=narrative(q),
-                required_fact=q.get("missing", "") if q.get("active") else "",
+                required_fact=q.get("missing", "") if q.get("active") or q.get("diagnosis") else "",
             )
         )
     md, html = render(case.path.name, sections)

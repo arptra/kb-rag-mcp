@@ -3,7 +3,8 @@
 import math
 import operator
 import re
-from collections import Counter
+from collections import Counter, defaultdict
+from itertools import combinations, product
 from time import monotonic
 
 from . import solver_search
@@ -269,12 +270,29 @@ def solve(
 
 
 def next_observation(spec, facts, alive, outcome):
-    """Which single unknown can separate the most rival predictions for this event?"""
+    """Preserve the single-field API: joint measurements never collapse into a guess."""
+    fields = _observation_set(spec, facts, alive, outcome, 1, 4096, 150)
+    return fields[0] if fields else None
+
+
+def next_observations(spec, facts, alive, outcome, *, max_nodes=4096, timeout_ms=150):
+    """Request a smallest useful set of fields. Return names, never simulated values.
+
+    A bounded search may miss useful sets. Return an empty list rather than claim
+    that a larger set is minimal before completing all smaller cardinalities.
+    """
+    return _observation_set(spec, facts, alive, outcome, None, max_nodes, timeout_ms)
+
+
+def _observation_set(spec, facts, alive, outcome, width, max_nodes, timeout_ms):
+    _check(type(max_nodes) is int and 0 < max_nodes <= 1_000_000)
+    _check(type(timeout_ms) is int and 0 < timeout_ms <= 60_000)
+    deadline = monotonic() + timeout_ms / 1000
     types, constraints, tests = _prepare(spec)
     candidates = set(alive)
     _check(candidates <= tests.keys(), "Неизвестная гипотеза")
-    if len(candidates) < 2:
-        return None
+    if len(candidates) < 2 or outcome is None:
+        return []
     known = {}
     for name, value in facts.items():
         try:
@@ -290,8 +308,6 @@ def next_observation(spec, facts, alive, outcome):
 
     live = {h: tests[h] for h in candidates}
     baseline = separated(_predict(live, known))
-    # Score relevant unknowns first, with a bounded observation budget.
-    # A partial domain must not be mistaken for a measured event.
     refs = Counter(
         k
         for h in spec["hypotheses"]
@@ -299,23 +315,47 @@ def next_observation(spec, facts, alive, outcome):
         for k in set(solver_search.references(h["when"]))
         if k not in known
     )
-    deadline = monotonic() + 0.15
-    best = None
-    for name in sorted(refs, key=lambda k: (-refs[k], k)):
-        scores = []
-        for value in spec["domains"][name]:
-            if monotonic() >= deadline:
-                return best[-1] if best else None
-            values = dict(known, **{name: value})
-            try:
-                if any(test(values) is False for test in constraints):
+    names = sorted(refs, key=lambda k: (-refs[k], k))
+    domains = spec["domains"]
+    affected = defaultdict(list)
+    for expr, condition in zip(spec.get("constraints", []), constraints, strict=True):
+        for name in set(solver_search.references(expr)):
+            affected[name].append(condition)
+    constrained = sorted(affected, key=lambda k: (len(domains[k]), k))
+
+    def budget():
+        nonlocal max_nodes
+        max_nodes -= 1
+        return max_nodes >= 0 and monotonic() < deadline
+
+    def feasible(values):
+        # Do not use the unmeasured completion to predict the original attempt.
+        states = [test(values) for test in constraints]
+        if False in states:
+            return False
+        if None not in states:
+            return True
+        rows = solver_search._rows(domains, constrained, values, affected, budget)
+        return next(rows, None) is not None
+
+    for size in range(1, min(len(names), width or len(names)) + 1):
+        best = None
+        for fields in combinations(names, size):
+            total = peak = count = 0
+            for values in product(*(domains[k] for k in fields)):
+                if not budget():
+                    return list(best[-1]) if best else sorted(fields) if peak else []
+                observed = {**known, **dict(zip(fields, values, strict=True))}
+                if not feasible(observed):
                     continue
-                predicted = _predict(live, values)
-            except ValueError:
-                continue
-            scores.append(separated(predicted) - baseline)
-        if scores and max(scores):
-            rank = (sum(scores) / len(scores), max(scores), name)
-            if best is None or rank > best:
-                best = rank
-    return best[-1] if best else None
+                gain = separated(_predict(live, observed)) - baseline
+                peak = max(peak, gain)
+                total += gain
+                count += 1
+            if peak:
+                rank = (total / count, peak, tuple(sorted(fields)))
+                if best is None or rank > best:
+                    best = rank
+        if best:
+            return list(best[-1])
+    return []

@@ -11,6 +11,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from time import monotonic
 
 from .access import git_env
 from .code_search import CodeSearch
@@ -187,25 +188,85 @@ def git_remote(source, argv, cwd, timeout):
     return result
 
 
-def prepare(s, dest, timeout):
-    if s["kind"] != "git":
-        raise ValueError("Ожидался Git")
-    result = git_remote(
-        s, ["clone", "--no-hardlinks", "--", s["url"], str(dest)], dest.parent, timeout
-    )
-    if result["code"]:
-        return result
-    ref = s.get("revision") or "HEAD"
-    rev = subprocess_result(
-        git_args("rev-parse", "--verify", "--end-of-options", ref + "^{commit}"), dest, timeout
-    )
+_ACCESS_FAILURE = re.compile(
+    r"permission denied|publickey|bad permissions|load key|identity file|authentication|"
+    r"host key verification|host identification has changed|access denied|unauthorized|"
+    r"forbidden|certificate|repository .*not found|\b(?:401|403|404)\b",
+    re.I,
+)
+_TRANSIENT_CLONE = re.compile(
+    r"connection (?:reset|timed out)|temporary failure in name resolution|broken pipe|"
+    r"early eof|unexpected disconnect while reading|remote end hung up unexpectedly|"
+    r"rpc failed.*curl (?:18|28|56|92)\b|(?:http|returned error:?)\s*(?:502|503|504)\b",
+    re.I,
+)
+
+
+def _checkout_revision(root, ref, deadline):
+    def run(*args):
+        return subprocess_result(git_args(*args), root, deadline - monotonic())
+
+    def resolve(name):
+        return run("rev-parse", "--verify", "--end-of-options", name + "^{commit}")
+
+    rev = resolve(ref)
     if rev["code"]:
         return rev
     sha = rev["out"].strip()
-    res = subprocess_result(git_args("checkout", "--detach", sha), dest, timeout)
-    if not res["code"]:
-        res.update(out=sha, version=sha, command=result["command"] + ["(checkout)", sha])
-    return res
+    if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha):
+        return response(code=65, err="Git не вернул полный SHA ревизии")
+    checkout = run("checkout", "--detach", sha)
+    if checkout["code"]:
+        return checkout
+    final = resolve("HEAD")
+    if final["code"]:
+        return final
+    if final["out"].strip() != sha:
+        return response(code=65, err="SHA после checkout отличается от выбранной ревизии")
+    return dict(final, out=sha, version=sha)
+
+
+def prepare(s, dest, timeout):
+    """Only publish a checked checkout. A failed transfer never owns the requested path."""
+    if s["kind"] != "git":
+        raise ValueError("Ожидался Git")
+    deadline = monotonic() + timeout
+    if dest.is_symlink() or (dest.exists() and (not dest.is_dir() or any(dest.iterdir()))):
+        return response(code=128, err="Каталог назначения Git уже занят")
+    for attempt in (1, 2):
+        # A fresh sibling directory provides isolated cleanup and a same-volume rename.
+        with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".investigator-clone-") as work:
+            staging = Path(work) / "checkout"
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return response(code=124, err="Исчерпан бюджет клонирования")
+            result = git_remote(
+                s, ["clone", "--no-hardlinks", "--", s["url"], str(staging)], dest.parent, remaining
+            )
+            if result["code"]:
+                error = result.get("error", "")
+                if (
+                    attempt == 1
+                    and result["code"] != 124
+                    and not _ACCESS_FAILURE.search(error)
+                    and _TRANSIENT_CLONE.search(error)
+                ):
+                    continue
+                return dict(result, clone_attempts=attempt)
+            final = _checkout_revision(staging, s.get("revision") or "HEAD", deadline)
+            if final["code"]:
+                return dict(final, clone_attempts=attempt)
+            try:
+                staging.rename(dest)
+            except OSError as exc:
+                return response(
+                    code=128, err="Не удалось разместить клон Git: " + type(exc).__name__
+                )
+            return dict(
+                final,
+                clone_attempts=attempt,
+                command=result["command"] + ["(checkout)", final["version"], "(rename)", str(dest)],
+            )
 
 
 def available_checks(s, root):
@@ -223,6 +284,9 @@ def available_checks(s, root):
 
 def snapshot(s):
     """Key repeated reads by source snapshot as well as action and input."""
+    if s.get("attachment") is True and s["kind"] == "history_files":
+        # The attachment worker verifies the content digest. Never walk its parent.
+        return s["version"]
     if s.get("version_file"):
         return hashlib.sha256(Path(s["version_file"]).read_bytes()).hexdigest()
     if s["kind"] not in {"files", "history_files"}:
@@ -317,6 +381,7 @@ def file_action(root, job, sha, timeout):
         files = text_files(root)
     terms = [v.casefold() for v in re.findall(r"[\w.-]+", job.get("query", ""))][:12]
     ranking = CodeSearch(job["query"]) if action == "search" and sha else None
+    annotations = {}
     hits = []
     versions = hashlib.sha256()
     for path in files:
@@ -324,13 +389,22 @@ def file_action(root, job, sha, timeout):
             return response(code=124, err="Таймаут поиска; укажите точный файл")
         if not eligible(path) or not path.is_file() or path.stat().st_size > MAX_FILE:
             continue
+        rel = path.relative_to(base).as_posix()
+        if ranking and not ranking.accepts(rel):
+            continue
         data = path.read_bytes()
         rows = data.decode("utf-8", errors="replace").splitlines()
-        rel = path.relative_to(base).as_posix()
         versions.update(rel.encode() + hashlib.sha256(data).digest())
         if ranking:
             ranking.add(rel, rows)
             continue
+        if action == "read" and sha and path.suffix == ".java" and job["line"] <= len(rows):
+            from .java_index import inspect
+
+            first = job["line"]
+            annotations = inspect(
+                base, path, data, first, min(len(rows), first + 39), text_files(root), until
+            )
         for n, line in enumerate(rows, 1):
             if action == "read":
                 include = job["line"] <= n < job["line"] + 40
@@ -348,15 +422,22 @@ def file_action(root, job, sha, timeout):
     if ranking:
         hits = ranking.ranked()
     out = "\n".join(row for _, row in sorted(hits, key=lambda x: -x[0])[:40])
-    return response(
+    result = response(
         out,
         version=sha or versions.hexdigest(),
         command=[action, str(root), job.get("path") or job.get("query"), str(job.get("line", 1))],
     )
+    return dict(result, **annotations)
 
 
 def execute(s, root, job, version, timeout):
     kind, act = s["kind"], job["action"]
+    if kind == "history_files" and s.get("attachment") is True:
+        from .local_history import lookup
+
+        if act != "lookup":
+            raise ValueError("Для вложений разрешён только поиск по ключу")
+        return lookup(s, job["query"], timeout)
     if act == "clone":
         return prepare(s, root, timeout)
     if kind == "mcp":

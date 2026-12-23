@@ -1,0 +1,358 @@
+"""A short, question-local walk over advertised database structure, never table contents."""
+
+import json
+import re
+import time
+
+from . import stand
+from .code_search import terms
+
+_STEPS = {
+    "schemas": ("listschemas", "getschemas", "showschemas"),
+    "tables": (
+        "listtables",
+        "gettables",
+        "showtables",
+        "listschematables",
+        "getschema",
+        "describeschema",
+    ),
+    "columns": (
+        "describetable",
+        "gettablecolumns",
+        "listcolumns",
+        "getcolumns",
+        "gettableschema",
+        "gettablemetadata",
+    ),
+    "links": (
+        "getforeignkeys",
+        "listforeignkeys",
+        "gettableforeignkeys",
+        "listtableforeignkeys",
+        "getrelationships",
+        "listrelationships",
+        "getrelations",
+        "listrelations",
+        "listconstraints",
+        "getconstraints",
+    ),
+}
+_SCHEMA = {"schema", "schemaname", "tableschema"}
+_TABLE = {"table", "tablename"}
+_GROUPS = (
+    (
+        ("кредит", "займ", "ссуд", "заем", "ипотек"),
+        {"loan", "loans", "credit", "credits", "lending", "mortgage"},
+    ),
+    (
+        ("платеж", "оплат", "погаш", "взнос"),
+        {"payment", "payments", "repayment", "repayments", "installment"},
+    ),
+    (
+        ("списан", "проводк", "зачисл"),
+        {"posting", "postings", "payment", "payments", "debit", "ledger"},
+    ),
+    (("договор",), {"contract", "contracts", "agreement", "agreements"}),
+    (("график",), {"schedule", "schedules"}),
+    (("заявк", "одобр", "отказ"), {"application", "applications", "decision", "decisions"}),
+    (("ставк", "процент"), {"rate", "rates", "interest"}),
+    (("перевод",), {"transfer", "transfers"}),
+    (("комисси",), {"fee", "fees", "commission"}),
+    (("карт",), {"card", "cards"}),
+    (("счет",), {"account", "accounts"}),
+)
+
+
+def _key(text):
+    return re.sub("[_.-]", "", text).lower()
+
+
+def _topic(q):
+    text = q.get("quote", "").casefold().replace("ё", "е")
+    for field in ("operation", "attempt", "id"):
+        identity = q.get(field)
+        if isinstance(identity, str) and identity:
+            text = re.sub(r"(?<!\w)" + re.escape(identity.casefold()) + r"(?!\w)", " ", text)
+    keywords = {v for v in terms(text) if v.isascii() and v.isalpha() and len(v) > 2}
+    for prefixes, synonyms in _GROUPS:
+        if any(p in text for p in prefixes):
+            keywords.update(synonyms)
+    return keywords
+
+
+def _identifier(value, q):
+    if (
+        not isinstance(value, str)
+        or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,62}", value)
+        or re.search(r"\d{3}", value)
+    ):
+        return False
+    return value.casefold() not in {
+        str(q.get(k, "")).casefold() for k in ("id", "operation", "attempt")
+    }
+
+
+def _names(out, step, q):
+    """Only take identifiers from the metadata collection matching the requested action."""
+    try:
+        payload = json.loads(out)
+    except (ValueError, TypeError, RecursionError):
+        return []
+    fields = {
+        "schemas": _SCHEMA,
+        "tables": _TABLE,
+        "columns": {"column", "columnname"},
+        "links": {
+            "referencedtable",
+            "referencedtablename",
+            "foreigntable",
+            "targettable",
+            "reftable",
+            "foreignkey",
+        },
+    }[step]
+    if isinstance(payload, dict):
+        keys = {"links": {"foreignkeys", "relationships", "relations", "constraints", "links"}}.get(
+            step, {step}
+        )
+        sections = [v for k, v in payload.items() if _key(k) in keys]
+        if len(sections) != 1:
+            return []
+        payload = sections[0]
+    if not isinstance(payload, list):
+        return []
+    names = set()
+    for item in payload:
+        schema = ""
+        if isinstance(item, dict):
+            keys = {_key(k): v for k, v in item.items()}
+            values = [keys[k] for k in sorted(fields) if k in keys]
+            if step == "links" and not values and "constraintname" in keys:
+                values.append(keys["constraintname"])
+            if "name" in keys and (not values or step != "links"):
+                values.append(keys["name"])
+            if not values or any(v != values[0] for v in values[1:]):
+                continue
+            value = values[0]
+            if step == "tables":
+                prefixes = [keys[k] for k in sorted(_SCHEMA) if k in keys]
+                if prefixes:
+                    schema = prefixes[0]
+                    if not _identifier(schema, q) or any(v != schema for v in prefixes):
+                        continue
+        else:
+            value = item
+        if step == "tables" and isinstance(value, str) and value.count(".") == 1:
+            prefix, value = value.split(".")
+            if not _identifier(prefix, q) or (schema and prefix != schema):
+                continue
+            schema = prefix
+        if _identifier(value, q):
+            names.add(f"{schema}.{value}" if schema else value)
+    keywords = _topic(q)
+    return sorted(names, key=lambda n: (-len(terms(n) & keywords), n))[:16]
+
+
+def _pick(names, q, *, schema=False):
+    """Abstain on a tied best match, including equally named tables in two schemas."""
+    values = set(names)
+    if schema and len(values) == 1:
+        return next(iter(values))
+    keywords = _topic(q)
+    ranks = {name: len(terms(name) & keywords) for name in values}
+    score = max(ranks.values(), default=0)
+    top = [name for name in ranks if ranks[name] == score]
+    return top[0] if score and len(top) == 1 else ""
+
+
+def _declared(field, q):
+    for key in ("const", "default", "enum"):
+        if key in field and field[key] is not None:
+            values = field[key] if key == "enum" else [field[key]]
+            return [v for v in values if _identifier(v, q)] if isinstance(values, list) else []
+    return []
+
+
+def _options(co):
+    result = {}
+    for name, entry in co.catalog.items():
+        src = co.sources.get(name, {})
+        if not src.get("auto_reads", True):
+            continue
+        for tool, spec in entry.get("tools", {}).items():
+            if stand.category(src, tool) != "database" or not stand.tool_allowed(src, tool, spec):
+                continue
+            key = re.sub(
+                r"^(?:postgresql|postgres|database|mysql|oracle|jdbc|sql|db)", "", _key(tool)
+            )
+            for step, choices in _STEPS.items():
+                if key in choices:
+                    result.setdefault(name, {}).setdefault(step, []).append(
+                        (choices.index(key), tool, spec)
+                    )
+    return result
+
+
+def _job(co, q, name, step, tools, schema, table):
+    for _, tool, spec in sorted(tools):
+        shape = spec["schema"]
+        props = shape.get("properties", {})
+        args = {}
+        for key, field in props.items():
+            kind = _key(key)
+            if kind in _SCHEMA:
+                value = schema or _pick(_declared(field, q), q, schema=True)
+            elif kind in _TABLE:
+                value = table
+            else:
+                value = ""
+            if not value:
+                continue
+            choices = field.get("enum", [value])
+            if (
+                not isinstance(choices, list)
+                or value not in choices
+                or field.get("const", value) != value
+            ):
+                break
+            args[key] = value
+        else:
+            if step in ("columns", "links") and not any(_key(k) in _TABLE for k in args):
+                continue
+            job = dict(action="call", tool=tool, arguments=args)
+            if stand.permitted(co.sources[name], job, spec):
+                return job
+
+
+async def collect(co, q):
+    """Spend at most four checks and leave at least two slots for code and reproduction."""
+    options = _options(co)
+    if not options:
+        return False
+    name = next(iter(options)) if len(options) == 1 else _pick(options, q)
+    if not name:
+        return False
+    stages = options[name]
+    reads = q.setdefault("metadata_reads", [])
+    budget = co.cfg["checks_per_question"]
+    owned = [row for row in co.evidence(q) if row.get("owner") == q["id"]]
+    known = {r.get("id") for r in owned}
+    spent = len(owned) + sum(r["id"] not in known for r in reads)
+    room = min(4, budget - max(2, min(4, budget // 2)) - spent)
+    progress = False
+
+    async def read(step, schema="", table=""):
+        nonlocal room, progress
+        job = _job(co, q, name, step, stages.get(step, []), schema, table)
+        if not job:
+            return []
+        criteria = dict(source=name, tool=job["tool"], arguments=job["arguments"])
+        for row in reads:
+            if all(row.get(k) == v for k, v in criteria.items()):
+                return row["names"]
+        receipt = next(
+            (r for r in owned if r.get("source") == name and r.get("action") == job), None
+        )
+        if receipt is not None and len(receipt.get("out", "")) == 1800 and hasattr(co.c, "rows"):
+            # evidence() truncates MCP output. Recover the full local receipt on resume.
+            record = next((r for r in co.c.rows(q["id"]) if r["id"] == receipt["id"]), None)
+            if record:
+                receipt = co.c.receipt(record) or receipt
+        if receipt is None:
+            if room <= 0 or len(reads) >= 4 or time.time() >= co.c.deadline:
+                return []
+            room -= 1
+            receipts = []
+            raw = dict(job, source=name, artifact="Структура БД без чтения записей")
+            changed = await co.checks(q, {"checks": [raw]}, exploratory=True, receipts=receipts)
+            if len(receipts) != 1:
+                return []
+            receipt = receipts[0]
+            progress |= bool(changed and not receipt["code"])
+        if receipt.get("intent") and (
+            receipt["intent"].get("source") != name or receipt["intent"].get("action") != job
+        ):
+            return []
+        names = _names(receipt.get("out"), step, q) if not receipt["code"] else []
+        reads.append(dict(criteria, id=receipt["id"], code=receipt["code"], names=names))
+        co.c.save(q)
+        return names
+
+    schema = ""
+    tables = stages.get("tables", [])
+    proposal = _job(co, q, name, "tables", tables, schema, "")
+    if proposal:
+        schema = next((v for k, v in proposal["arguments"].items() if _key(k) in _SCHEMA), "")
+    elif tables:
+        schema = _pick(await read("schemas"), q, schema=True)
+        if not schema:
+            return progress
+    names = await read("tables", schema)
+    if not tables:
+        # A closed enum also authenticates a table name without listing the catalogue.
+        names = [
+            v
+            for step in ("columns", "links")
+            for _, _, spec in stages.get(step, [])
+            for key, field in spec["schema"].get("properties", {}).items()
+            if _key(key) in _TABLE
+            for v in _declared(field, q)
+        ]
+    selected = _pick(names, q)
+    if not selected:
+        if not tables and not names:
+            await read("schemas")
+        return progress
+    if "." in selected:
+        declared, selected = selected.split(".")
+        if schema and declared != schema:
+            return progress
+        schema = declared
+    needs_schema = any(
+        _key(k) in _SCHEMA
+        for step in ("columns", "links")
+        for _, _, spec in stages.get(step, [])
+        for k in spec["schema"].get("required", [])
+    )
+    if not schema and needs_schema and "schemas" in stages:
+        schema = _pick(await read("schemas"), q, schema=True)
+        if not schema:
+            return progress
+    await read("columns", schema, selected)
+    await read("links", schema, selected)
+    return progress
+
+
+async def fallback(co, q):
+    """Use one static metadata-only query when native introspection did not run."""
+    if len(co.structural_sql) != 1 or q.get("metadata_reads") or time.time() >= co.c.deadline:
+        return False
+    name, (_, job) = next(iter(co.structural_sql.items()))
+    if not co.permitted(name, job):
+        return False
+    evidence = co.evidence(q)
+    spent = sum(row.get("owner") == q["id"] for row in evidence)
+    if spent >= co.cfg["checks_per_question"] - 2 or any(
+        row["source"] == name and row["action"] == job for row in evidence
+    ):
+        return False
+    result = await co.action(
+        q["id"],
+        "stand-structure-" + name,
+        name,
+        job,
+        artifact="Только системный каталог information_schema, первые 200 полей и ограничений",
+    )
+    q.setdefault("metadata_reads", []).append(
+        dict(
+            source=name,
+            tool="information_schema (до 200 строк каталога)",
+            arguments={},
+            id=result["id"],
+            code=result["code"],
+            names=[],
+        )
+    )
+    co.c.save(q)
+    return not result["code"] and bool(result["out"])

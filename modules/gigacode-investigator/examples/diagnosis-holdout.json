@@ -1,0 +1,116 @@
+[
+  {
+    "ticket": "Справку о полном погашении уже выдали. Почему виджет на главном экране до сих пор показывает долг 12 600 ₽?",
+    "events": [
+      {"operationId":"HM-401","attemptId":"01","service":"loan-book","loanId":"L-41","revision":32,"due":0,"recordedAt":"2026-09-10T10:12:46+03:00"},
+      {"operationId":"HM-401","attemptId":"01","service":"mobile-backend","loanId":"L-41","revision":31,"due":12600,"servedAt":"2026-09-10T11:50:12+03:00","asOf":"2026-09-10T09:00:00+03:00"}
+    ],
+    "expected":["stale_read"]
+  },
+  {
+    "ticket": "В форме выбрал внесение денег на счёт вклада, но операция ушла на погашение рассрочки. В какой точке подменился тип поручения?",
+    "events": [
+      {"operationId":"HM-402","attemptId":"01","service":"front","product":"DEPOSIT","action":"TOP_UP","reference":"F-30"},
+      {"operationId":"HM-402","attemptId":"01","service":"dispatch","reference":"F-30","product":"DEPOSIT","destination":"installments.repayments","handler":"InstallmentPayment"}
+    ],
+    "expected":["routing"]
+  },
+  {
+    "ticket": "Терминал ровно через три секунды вернул «попробуйте позднее». Сотрудник видит разрешение на выдачу денег, а купюры так и не выданы.",
+    "events": [
+      {"operationId":"HM-403","attemptId":"01","service":"atm-host","correlationId":"A-531","startMs":18200,"waitMs":3000,"endMs":21200,"resultCode":"ETIMEDOUT"},
+      {"operationId":"HM-403","attemptId":"01","service":"limits","correlationId":"A-531","completedMs":21920,"resultCode":"ALLOW"}
+    ],
+    "expected":["deadline"]
+  },
+  {
+    "ticket": "Магазину сначала заплатил 2490 ₽, через час вся сумма вернулась на карту. Покупку я не отменял. Чем объясняется зачисление?",
+    "events": [
+      {"operationId":"HM-404","attemptId":"01","service":"journal","entryNo":"B-70","direction":"D","amount":2490,"postedAt":"2026-10-12T10:30:01Z"},
+      {"operationId":"HM-404","attemptId":"02","service":"journal","entryNo":"B-71","direction":"C","amount":2490,"originalEntry":"B-70","reasonCode":"VOID","postedAt":"2026-10-12T11:31:06Z"}
+    ],
+    "expected":["reversal"],
+    "exclude":["double_request"]
+  },
+  {
+    "ticket": "В реестре зачислений три позиции по 19,99 ₽. По тарифу комиссия 2,5 процента. Почему удержали 1,47 ₽, если от общей суммы получается 1,49 ₽ при отсечении дробной копейки?",
+    "events": [
+      {"operationId":"HM-405","attemptId":"01","service":"tariff","line":1,"base":"19.99","calculated":"0.49975","charged":"0.49"},
+      {"operationId":"HM-405","attemptId":"01","service":"tariff","line":2,"base":"19.99","calculated":"0.49975","charged":"0.49"},
+      {"operationId":"HM-405","attemptId":"01","service":"tariff","line":3,"base":"19.99","calculated":"0.49975","charged":"0.49"}
+    ],
+    "expected":["rounding"]
+  },
+  {
+    "ticket": "В чеке стоит 31 января. В январский график взнос не вошёл, его целиком учли за февраль. Можете проверить, почему январь остался неоплаченным?",
+    "events": [
+      {"operationId":"HM-406","attemptId":"01","service":"payments","acceptedAt":"2026-01-31T23:57:10+03:00","businessDay":"2026-02-01","amount":8450},
+      {"operationId":"HM-406","attemptId":"01","service":"schedule","cycle":"2026-02","allocated":8450}
+    ],
+    "expected":["period"]
+  },
+  {
+    "ticket": "Из кассы отправлено одно поручение на госпошлину. В главной книге нашлись две расходные записи. Успели ли обработчики увидеть результат друг друга до записи?",
+    "events": [
+      {"operationId":"HM-407","attemptId":"T-1","service":"cash-journal","worker":"p7","requestId":"K-312","idempotencyKey":"tax-312","readAt":"09:10:00.012","found":0,"committedAt":"09:10:00.045","postingId":"X-1","debit":1800},
+      {"operationId":"HM-407","attemptId":"T-2","service":"cash-journal","worker":"p8","requestId":"K-312","idempotencyKey":"tax-312","readAt":"09:10:00.017","found":0,"committedAt":"09:10:00.049","postingId":"X-2","debit":1800}
+    ],
+    "expected":["dedup_race"],
+    "exclude":["projection","dedup_key"]
+  },
+  {
+    "ticket": "Один и тот же перевод другу вижу в ленте два раза, но доступный остаток уменьшился всего на 500 ₽. Банк и правда провёл его повторно?",
+    "events": [
+      {"operationId":"HM-408","attemptId":"01","service":"book","postingId":"L-919","amount":500,"entryCount":1},
+      {"operationId":"HM-408","attemptId":"01","service":"feed","itemId":"I-81","postingId":"L-919","amount":500},
+      {"operationId":"HM-408","attemptId":"01","service":"feed","itemId":"I-82","postingId":"L-919","amount":500}
+    ],
+    "expected":["projection"]
+  },
+  {
+    "ticket": "Хочу снять со вклада 8500 из оставшихся 10 тысяч. Банк отклонил заявку на частичное снятие, хотя денег хватает.",
+    "events": [
+      {"operationId":"HM-409","attemptId":"01","service":"deposits","available":10000,"requested":8500,"after":1500,"minimum":2000,"status":"REJECTED","reasonCode":"MIN_BALANCE"}
+    ],
+    "expected":["guard"]
+  },
+  {
+    "ticket": "Обмен оформил в 13:59 по курсу 91, а рубли в 14:01 посчитали по 93. Какой момент взяли для выбора котировки?",
+    "events": [
+      {"operationId":"HM-410","attemptId":"01","service":"fx","orderedAt":"13:59:03","bookedAt":"14:01:20","priceAt":"14:01:20","executedRate":93},
+      {"operationId":"HM-410","attemptId":"01","service":"prices","validFrom":"13:00:00","validTo":"14:00:00","rate":91},
+      {"operationId":"HM-410","attemptId":"01","service":"prices","validFrom":"14:00:00","validTo":"15:00:00","rate":93}
+    ],
+    "expected":["time_basis"]
+  },
+  {
+    "ticket": "Залог сняли в банке ещё вчера, а регистратор не получил электронное заявление. На каком шаге остановилась отправка?",
+    "events": [
+      {"operationId":"HM-411","attemptId":"01","service":"collateral","entityId":"R-29","state":"RELEASED","committedAt":"2026-10-22T11:20:00Z"},
+      {"operationId":"HM-411","attemptId":"01","service":"collateral","table":"outgoing_messages","entityId":"R-29","messageId":"M-12","status":"UNSENT","tries":0,"asOf":"2026-10-23T09:20:00Z"}
+    ],
+    "expected":["outbox"],
+    "exclude":["consumer"]
+  },
+  {
+    "ticket": "Договор № 77004. Один из двух переводов в пятницу вызвал вопрос у бухгалтерии, но номер спорного перевода пока не нашли.",
+    "events": [
+      {"operationId":"HM-412-A","attemptId":"01","service":"transfer","contractNumber":"77004","reference":"R-100","eventId":"E-901","amount":6900},
+      {"operationId":"HM-412-B","attemptId":"01","service":"transfer","contractNumber":"77004","reference":"R-101","eventId":"E-902","amount":8300}
+    ],
+    "exclude":["redelivery","dedup_key","projection","dedup_race"]
+  },
+  {
+    "ticket": "Планирую перевести 30 000 рублей собственнику квартиры через неделю. Где заранее посмотреть тариф?",
+    "events": [],
+    "exclude":["retry","redelivery","rollback","reversal","posting_retry","guard","consumer","outbox"]
+  },
+  {
+    "ticket": "Аренда машины обошлась в 4600 ₽. Рядом с оплатой вижу ещё 15 000 ₽ за залог. Прокатчик говорит, что вторую сумму только зарезервировали. Где это проверить?",
+    "events": [
+      {"operationId":"HM-414-A","attemptId":"01","service":"card","merchantId":"RENT-08","category":"RENTAL","amount":4600,"postingId":"R-130","state":"POSTED"},
+      {"operationId":"HM-414-B","attemptId":"01","service":"card","merchantId":"RENT-08","category":"DEPOSIT","amount":15000,"authorizationId":"AU-901","state":"HELD","captured":false}
+    ],
+    "exclude":["redelivery","dedup_key","dedup_race","posting_retry","projection"]
+  }
+]

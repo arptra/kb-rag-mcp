@@ -25,6 +25,7 @@ class VerificationEvidence(unittest.TestCase):
         self.case.put(
             "config",
             {
+                "data_mode": "test",
                 "sources": {
                     "corp-kb": {"kind": "mcp", "server": "corp-kb"},
                     "history": {"kind": "history_files", "path": str(self.root)},
@@ -32,7 +33,7 @@ class VerificationEvidence(unittest.TestCase):
                     "repo": {"kind": "git", "url": str(self.root)},
                     "scm": {"kind": "mcp", "server": "bitbucket"},
                     "db": {"kind": "mcp", "server": "mcp-db"},
-                }
+                },
             },
         )
         self.co = Coordinator(self.case)

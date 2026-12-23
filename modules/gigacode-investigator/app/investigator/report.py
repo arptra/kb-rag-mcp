@@ -1,6 +1,7 @@
 import json
 import shlex
 
+from . import counterfactual, initiative
 from .active import narrative
 from .common import dump, write
 from .roles import MODEL_ROLES
@@ -41,7 +42,29 @@ def render(c):
         lines.append("")
     registry = c.get("catalog", {})
     reasons = c.get("unavailable", {})
+    if c.get("config", {}).get("data_mode") != "test":
+        lines += [
+            "## Границы расследования",
+            "",
+            "Инцидент в продакшене. Факты об операции проверяются только по локальным вложениям. "
+            "Стенд используется для изучения структуры и синтетических проверок. "
+            "Результат теста не устанавливает событие у клиента.",
+            "",
+        ]
+        for name, reason in sorted(c.get("excluded_sources", {}).items()):
+            lines.append(f"- {name} · {reason}")
+        for qid, q in questions.items():
+            for item in q.get("metadata_reads", []):
+                ref = item["id"]
+                state = "ошибка" if item["code"] else "метаданные"
+                lines.append(f"- {qid} · {item['tool']} · {state} · [{ref}](evidence/{ref}.json)")
+        lines.append("")
     lines += ["## Источники", ""]
+    for warning in c.get("input_warnings", []):
+        lines.append("- " + warning)
+    if c.get("cli_unavailable"):
+        lines += ["Модель CLI не запущена. Выполнены автономные проверки источников.", ""]
+    access = c.get("access", {})
     for name in sorted(set(registry) | set(reasons)):
         info = registry.get(name, {})
         lines.append(
@@ -52,6 +75,17 @@ def render(c):
                 or "настроен"
             )
         )
+        if c.get("access") is not None:
+            stats = access.get(name, {})
+            if "tools" in info:
+                lines[-1] += f" · объявлено инструментов чтения {len(info['tools'])}"
+            if stats:
+                lines[-1] += (
+                    f" · с данными {stats['data']} · пустых ответов {stats['empty']}"
+                    f" · ошибок чтения {stats['errors']} · [{stats['last']}](evidence/{stats['last']}.json)"
+                )
+            else:
+                lines[-1] += " · запрос данных не выполнялся"
     if not registry:
         lines.append("Источники для инструментальных проверок не настроены.")
     lines.append("")
@@ -69,6 +103,8 @@ def render(c):
                 "",
             ]
         )
+        if q.get("flow"):
+            lines.extend([initiative.progress(q["flow"]), ""])
         if q.get("experience"):
             lines.append("Опыт похожих дел использован при выборе проверок.")
             for item in q["experience"]:
@@ -108,7 +144,20 @@ def render(c):
                         f"- {label} [{ref['id']}](evidence/{ref['id']}.json) · {ref['quote']}"
                     )
             lines.append("")
-        if d and d["kind"] in {"incident", "trace"}:
+        if d and d["kind"] == "attempts":
+            lines.append(f"Проверены попытки операции {q['operation']}.")
+            for part in d["attempts"]:
+                lines.append(f"- Попытка {part['attempt']} · {part['summary']}")
+                for label, ref in (
+                    ("Результат", {"id": part["evidence"], "quote": part["quote"]}),
+                    ("История", part["history"]),
+                    ("Условие", part["code"]),
+                    ("Правило", part["rule"]),
+                ):
+                    lines.append(
+                        f"  - {label} [{ref['id']}](evidence/{ref['id']}.json) · {ref['quote']}"
+                    )
+        elif d and d["kind"] in {"incident", "trace"}:
             lines.append(
                 f"Связь с исходной операцией подтверждена: {q['operation']}, попытка {q['attempt']}."
             )
@@ -144,6 +193,32 @@ def render(c):
             lines.extend(["", "### Что удалось различить", ""])
             lines.extend("- " + line for line in narrative(q))
             lines.append("")
+        if q.get("diagnosis", {}).get("candidates"):
+            lines.extend(
+                [
+                    "",
+                    "### Версии для проверки",
+                    "",
+                    "Предположения поискового алгоритма. Подтверждённые выводы приведены отдельно.",
+                    "",
+                ]
+            )
+            for candidate in q["diagnosis"]["candidates"][:8]:
+                refs = " ".join(f"[{rid}](evidence/{rid}.json)" for rid in candidate["refs"][:4])
+                lines.append(
+                    f"- {candidate['description']}. {candidate['check'].rstrip('?')}. {refs}".rstrip()
+                )
+            lines.append("")
+        path = q.get("data_path", {})
+        if path.get("steps"):
+            lines.extend(["", "### Как получены идентификаторы", ""])
+            for step in path["steps"]:
+                lines.append(
+                    f"- {step['source']} · {step['tool']} · искали {step['target']} · [{step['id']}](evidence/{step['id']}.json)"
+                )
+        if path.get("truncated"):
+            lines.append("Поиск пути получения данных ограничен бюджетом.")
+        lines.extend(counterfactual.narrative(q))
         if q.get("experiment_count"):
             lines.append(f"Дополнительных раундов сравнения версий · {q['experiment_count']}.")
         lines += ["", "### Проверки и версии", ""]
@@ -159,6 +234,11 @@ def render(c):
             lines.append(
                 f"- {link} · {i['source']} · {i['artifact'] or row['kind']} · код {r['code']} · {r['end'] - r['start']:.2f} с"
             )
+            if "record_numbers" in r and r["record_numbers"]:
+                numbers = ", ".join(str(n) for n in r["record_numbers"][:20])
+                if len(r["record_numbers"]) > 20:
+                    numbers += "…"
+                lines.append(f"  Совпавшие записи локального снимка · {numbers}.")
             if r["command"]:
                 lines.append(
                     "  Команда или источник: `" + shlex.join(str(a) for a in r["command"]) + "`."
@@ -167,6 +247,9 @@ def render(c):
                 lines.append(f"  Версия: `{r['version']}`.")
             if "input" in i["action"]:
                 lines.append(f"  JSON на stdin: `{dump(i['action']['input'])}`.")
+            if i.get("artifact", "").startswith("replay:"):
+                lines.append("  Синтетическая проверка воспроизводимости.")
+                continue
             if r["id"] in measured:
                 m = measured[r["id"]]
                 if "predictions" in m:

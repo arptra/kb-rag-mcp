@@ -38,6 +38,8 @@ def describe(kind, intent):
     if kind == "review" and intent.get("redirect"):
         verb = "Ищу другой способ проверить гипотезу"
     target = job.get("tool") or job.get("check") or job.get("path") or job.get("query")
+    if kind == "lookup" and intent.get("local_attachment"):
+        target = "сверка полей" if target == "@fields" else "по ключу внутри выгрузки"
     parts = [verb, intent.get("source_label") or intent.get("source") or "GigaCode"]
     if target:
         parts.append(target)
@@ -122,6 +124,8 @@ def snapshot(c):
         report = c.path / ("verify.md" if c.get("verification") else "report.md")
         return {
             "case": c.path.name,
+            "data_mode": c.get("config", {}).get("data_mode", "production"),
+            "excluded_sources": c.get("excluded_sources", {}),
             "ssh_request": c.get("ssh_request") if state == WAITING else None,
             "state": state,
             "stage": "Проверка завершена"
@@ -142,6 +146,13 @@ def snapshot(c):
 
 def show(state, show_questions=True):
     print(f"{state['case']} · {state['state']}", flush=True)
+    if state.get("data_mode") == "production":
+        print(
+            "Продакшен · записи из приложений · на стенде только структура и синтетические проверки",
+            flush=True,
+        )
+    elif state.get("data_mode") == "test":
+        print("Тестовый инцидент · разрешена история стенда", flush=True)
     if state["stage"]:
         print(f"Этап: {state['stage']}", flush=True)
     qs = state["questions"]
@@ -154,13 +165,19 @@ def show(state, show_questions=True):
             for q in qs:
                 status = verdicts.get(q["status"], q["status"])
                 print(f"{q['id']} · {status} · {brief(q['quote'])}", flush=True)
+                if q.get("flow"):
+                    from .initiative import progress
+
+                    print(progress(q["flow"]), flush=True)
                 if state_q := q.get("active"):
                     print(
                         f"Экспериментов {len(state_q['trials'])} · независимых проверок {len(state_q['probes'])} · версий по операции {len(state_q['alive'])}",
                         flush=True,
                     )
-                    if q.get("missing") and q["status"] == "частичный":
-                        print("Нужно подтвердить · " + brief(q["missing"], 350), flush=True)
+                if q.get("missing") and q["status"] == "частичный":
+                    print("Нужно подтвердить · " + brief(q["missing"], 350), flush=True)
+                if q.get("stop"):
+                    print(q["stop"], flush=True)
     for task in state["active"]:
         print(task_line(task), flush=True)
     if state["last_event"]:

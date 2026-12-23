@@ -11,6 +11,8 @@ import zipapp
 import zipfile
 from pathlib import Path
 
+import chat_install
+
 MARKER = "gigacode-investigator"
 ROOT = Path(__file__).resolve().parent
 COMMANDS = (
@@ -83,25 +85,35 @@ def replace(source, target):
         os.replace(staged, target)
 
 
-def apply_files(changes, backup, verify=None, originals=None):
+def apply_files(changes, backup, verify=None, originals=None, *, chat=None):
     """Keep originals for rollback. New commands have no backup and are removed on failure."""
     for target in originals or changes:
         if target.exists():
             shutil.copy2(target, backup / target.name)
     applied = []
+    chat_applied = False
     try:
         for target, source in changes.items():
             replace(source, target)
             applied.append(target)
+        if chat:
+            chat.apply()
+            chat_applied = True
         if verify:
             verify()
+        if chat:
+            chat.verify()
     except (Exception, KeyboardInterrupt):
-        for target in reversed(applied):
-            old = backup / target.name
-            if old.exists():
-                replace(old, target)
-            else:
-                target.unlink(missing_ok=True)
+        try:
+            if chat_applied:
+                chat.rollback()
+        finally:
+            for target in reversed(applied):
+                old = backup / target.name
+                if old.exists():
+                    replace(old, target)
+                else:
+                    target.unlink(missing_ok=True)
         raise
 
 
@@ -121,12 +133,17 @@ def install():
         description="Установить команду investigate для текущего пользователя"
     )
     p.add_argument("--bin-dir", type=Path, default=Path.home() / ".local/bin")
+    p.add_argument("--chat-project", type=Path, help="подключить чат в проекте GigaCode")
     group = p.add_mutually_exclusive_group()
     group.add_argument("--commands-dir", type=Path, help="каталог Markdown-команд совместимого CLI")
     group.add_argument("--cli-only", action="store_true", help="установить только программу")
     args = p.parse_args()
     if sys.version_info < (3, 11) or os.name != "posix":
         p.error("Требуются Python 3.11+ и Linux или macOS")
+    try:
+        chat_install.configure(args)
+    except (OSError, ValueError) as exc:
+        p.error(str(exc))
     dest = args.bin_dir.expanduser().resolve() / "investigate"
     if dest.is_symlink():
         p.error(f"Путь программы является символьной ссылкой: {dest}")
@@ -140,6 +157,7 @@ def install():
     directory = None if args.cli_only else args.commands_dir or default_commands()
     try:
         commands = command_files(directory, dest)
+        chat = chat_install.plan(args, dest, directory) if args.chat_project else None
         dest.parent.mkdir(parents=True, exist_ok=True)
         if commands:
             next(iter(commands)).parent.mkdir(parents=True, exist_ok=True)
@@ -149,12 +167,15 @@ def install():
             build(file)
             backup = tmp / "backup"
             backup.mkdir()
-            apply_files({dest: file, **stage_commands(tmp, commands)}, backup)
+            apply_files({dest: file, **stage_commands(tmp, commands)}, backup, chat=chat)
     except (OSError, ValueError) as exc:
         p.error(str(exc))
     for command in commands:
         print(f"/{command.stem} · {command}")
     print("Установлен:", dest)
+    if chat:
+        print("Подключён чат GigaCode в проекте:", chat.path)
+        print("Откройте новую сессию GigaCode в доверенной папке этого проекта.")
     print("Диагностика:", shlex.quote(str(dest)), "doctor")
     if str(dest.parent) not in os.get_exec_path():
         print("Для вызова investigate по имени добавьте каталог в PATH:")

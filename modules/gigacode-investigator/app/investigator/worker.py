@@ -50,6 +50,19 @@ def model(cli, role, payload, timeout, legacy=False, previous=False):
         from .design import GUIDANCE, V1_GUIDANCE
 
         instructions = {role: instructions[role] + (V1_GUIDANCE if payload.get("v1") else GUIDANCE)}
+    if payload.get("guided") and not payload.get("attach_phase"):
+        from .diagnosis import EXTENSION, GUIDANCE
+
+        detail = EXTENSION if payload.get("active") and role in {"plan", "review", "devil"} else ""
+        instructions = {role: instructions[role] + GUIDANCE + detail}
+    if payload.get("adaptive"):
+        from .initiative import GUIDANCE
+
+        instructions = {role: instructions[role] + GUIDANCE}
+    if payload.get("production_case"):
+        from .boundary import GUIDANCE
+
+        instructions = {role: instructions[role] + GUIDANCE}
     prompt = (
         prompts.COMMON
         + "\n"

@@ -27,8 +27,12 @@ def connection(profile, env, cwd, timeout):
             if expect:
                 while True:
                     line = child.stdout.readline(MAX_FRAME + 1)
-                    if not line or len(line) > MAX_FRAME:
-                        raise ValueError("MCP закрыл канал или превысил размер сообщения")
+                    if not line:
+                        raise ConnectionError("MCP закрыл канал")
+                    if len(line) > MAX_FRAME:
+                        raise ValueError("Превышен размер сообщения MCP")
+                    if not line.strip():
+                        continue
                     obj = json.loads(line)
                     if obj.get("id") == message["id"] and "method" not in obj:
                         return obj
@@ -51,7 +55,8 @@ def connection(profile, env, cwd, timeout):
         try:
             yield send, {}
         finally:
-            child.stdin.close()
+            with contextlib.suppress(BrokenPipeError):
+                child.stdin.close()
             child.stdout.close()
             if child.poll() is None:
                 child.terminate()
@@ -99,7 +104,7 @@ def connection(profile, env, cwd, timeout):
                             if obj.get("id") == message["id"] and "method" not in obj:
                                 return obj
                             data = []
-                    raise ValueError("Поток MCP закончился без ответа")
+                    raise ConnectionError("Поток MCP закончился без ответа")
                 raw = result.read(MAX_FRAME + 1)
                 if len(raw) > MAX_FRAME:
                     raise ValueError("Слишком большой ответ MCP")

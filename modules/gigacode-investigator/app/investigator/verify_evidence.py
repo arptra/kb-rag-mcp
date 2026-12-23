@@ -231,7 +231,33 @@ def evidence(co, q):
         configured = "read_tool" if row["kind"] == "read" else "tool"
         tool = job.get("tool") or source.get(configured) or row["kind"]
         kind = _kind(co, name, job, tool, result)
-        if source["kind"] in {"files", "history_files", "git"}:
+        if getattr(co, "production", False) and not co.permitted(name, job):
+            continue
+        if source.get("attachment"):
+            positions = result.get("record_numbers")
+            if (
+                source.get("attachment") is not True
+                or source["kind"] != "history_files"
+                or row["kind"] != "lookup"
+                or job.get("query") == "@fields"
+                or not re.fullmatch(r"[a-f0-9]{64}", str(source.get("version", "")))
+                or result.get("version") != source["version"]
+                or not isinstance(positions, list)
+                or not positions
+                or any(type(i) is not int or i < 1 for i in positions)
+                or sorted(set(positions)) != positions
+                or len(positions) != len(result["out"].split("\n"))
+            ):
+                continue
+            # An explicitly selected input report cannot serve as its own evidence.
+            path = Path(source["path"])
+            try:
+                if report and report.exists() and path.samefile(report):
+                    continue
+            except OSError:
+                continue
+            lines = _remote_lines(result["out"], kind)
+        elif source["kind"] in {"files", "history_files", "git"}:
             lines = _local_lines(source, result["out"], report, home)
         else:
             lines = _remote_lines(result["out"], kind)

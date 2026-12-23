@@ -52,8 +52,20 @@ def prepare(home, args, latest):
         text = load_report(file)
     if args.config and not args.config.is_file():
         raise ValueError("Указанный файл конфигурации не найден")
+    original = cfg
     if args.config or not cfg:
         cfg = config(args.config)
+    if original:
+        from .attachments import next_name
+
+        attached = {n: s for n, s in original["sources"].items() if s.get("attachment")}
+        if attached or original.get("data_mode") != "test":
+            cfg["data_mode"] = "production"
+        if args.config:
+            for name, source in attached.items():
+                if name in cfg["sources"]:
+                    name = next_name(cfg["sources"])
+                cfg["sources"][name] = source
     # An untrusted report cannot grant permission to run code or external adapters.
     cfg["memory"] = False
     cfg["cli"] = report_cli(cfg)
@@ -213,7 +225,7 @@ def assess(claim, reply, facts):
 class Verifier(Coordinator):
     """Share discovery, process supervision and read policy, never the original case state."""
 
-    def normalize(self, raw):
+    def normalize(self, raw, *, exploratory=True):
         if not isinstance(raw, dict) or raw.get("action") not in (
             "search",
             "read",
@@ -303,6 +315,8 @@ class Verifier(Coordinator):
         # Read the original operation independently, even when the planner proposes nothing.
         options = []
         for name, src in list(self.sources.items()):
+            if name not in self.catalog:
+                continue
             kind = src["kind"]
             if kind == "history_files" or (src.get("role") == "history" and src.get("tool")):
                 if q["operation"] and q["kind"] in ("event", "cause"):
@@ -311,11 +325,19 @@ class Verifier(Coordinator):
                         dict(
                             source=name,
                             action="lookup",
-                            query=q["operation"],
+                            query=(
+                                q["operation"] + " " + q["attempt"]
+                                if src.get("attachment") and q["attempt"]
+                                else q["operation"]
+                            ),
                             artifact="Запись операции и альтернативные попытки",
                         ),
                     )
             elif kind in {"kb_http", "files", "mcp"} and q["query"] != self.c.get("initial_query"):
+                if self.production:
+                    q["query"] = self.scope.initial(q["query"])
+                    if q["query"] == self.c.get("initial_query"):
+                        continue
                 if kind == "mcp" and not src.get("tool"):
                     tools = self.catalog[name].get("tools", {})
                     job = seed_call(
@@ -480,6 +502,13 @@ class Verifier(Coordinator):
         except KeyRequired as exc:
             self.key_needed = str(exc)
             return
+        if self.production and q["kind"] in {"cause", "event"} and decision["status"] == "unknown":
+            from .boundary import gap
+
+            decision["next_step"] = gap(
+                {"missing": decision["next_step"]},
+                any(s.get("attachment") for s in self.sources.values()),
+            )
         q.update(decision)
         self.c.save(q)
         self.c.event(q["id"], LABELS[q["status"]])

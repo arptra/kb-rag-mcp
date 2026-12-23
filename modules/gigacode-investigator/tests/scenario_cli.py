@@ -195,7 +195,9 @@ def plan(ctx):
                 )
             ]
         )
-    audit = next((x for x in ev if x["source"] == "audit"), None)
+    attached = ctx.get("production_case", False)
+    name = "attachment-1" if attached else "audit"
+    audit = next((x for x in ev if x["source"] == name), None)
     if not audit:
         return dict(
             decision={
@@ -223,7 +225,11 @@ def plan(ctx):
         "boundary": {"created": "09:59", "processed": "10:01"},
         "active_from": "10:00",
     }
-    revision = audit["out"].partition(" sha=")[2].strip()
+    revision = (
+        json.loads(audit["out"]).get("sha", "")
+        if attached
+        else audit["out"].partition(" sha=")[2].strip()
+    )
     if not test or not source:
         return dict(
             checks=[
@@ -279,7 +285,11 @@ def plan(ctx):
     )
     if source["version"] in audit["out"]:
         d.update(
-            kind="incident", history={"id": audit["id"], "quote": audit["out"].split(": ", 1)[1]}
+            kind="incident",
+            history={
+                "id": audit["id"],
+                "quote": audit["out"] if attached else audit["out"].split(": ", 1)[1],
+            },
         )
     return dict(decision=d, checks=[], missing=missing)
 

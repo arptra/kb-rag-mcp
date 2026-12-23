@@ -7,14 +7,33 @@ import json
 import re
 import time
 
-from . import active, branches, experiments, memory, routing, search_policy, trial
-from .access import ssh_url
+from . import (
+    active,
+    boundary,
+    branches,
+    counterfactual,
+    diagnosis,
+    experiments,
+    initiative,
+    itinerary,
+    local_history,
+    memory,
+    metadata,
+    routing,
+    search_policy,
+    stand,
+    trial,
+)
+from .access import record_key, ssh_url, transport_key
 from .common import digest, dump
 from .discovery import historical, repositories, seed_call
 from .roles import MODEL_ROLES, allowed_check, catalog_for
 from .sources import KB, available_checks, diagnostic_files, snapshot
 from .store import (
     ACTIVE_REV,
+    ADAPTIVE_REV,
+    ATTACH_REV,
+    DIAGNOSIS_REV,
     EXPERIMENT_REV,
     LEGACY_REV,
     PREVIOUS_REV,
@@ -59,21 +78,38 @@ class Coordinator:
         self.c = case
         self.cfg = case.get("config")
         self.sources = dict(self.cfg["sources"])
+        self.production = self.cfg.get("data_mode") != "test" or any(
+            s.get("attachment") for s in self.sources.values()
+        )
+        self.scope = boundary.Scope(case) if self.production else None
+        self.excluded = {}
+        self.structural_sql = {}
         self.repo_locks = {}
         self.repos = case.path / "repos" / str(case.get("epoch"))
         self.repos.mkdir(parents=True, exist_ok=True)
         self.catalog = {}
         self.reasons = {}
         self.legacy = case.get("instructions") == LEGACY_REV
+        self.guided = (
+            case.get("instructions") in (PROMPT_REV, ADAPTIVE_REV, DIAGNOSIS_REV)
+            and self.cfg.get("planner", "cost") != "off"
+        )
         self.active = (
-            case.get("instructions") in (PROMPT_REV, SEARCH_REV, ACTIVE_REV)
+            case.get("instructions")
+            in (PROMPT_REV, ADAPTIVE_REV, DIAGNOSIS_REV, ATTACH_REV, SEARCH_REV, ACTIVE_REV)
             and self.cfg.get("active_experiments", True)
             and self.cfg.get("experiment_passes", 2) > 0
         )
+        self.adaptive = case.get("instructions") in (PROMPT_REV, ADAPTIVE_REV)
+        self.discovering = {}
         self.experience = []
         self.key_needed = None
 
     async def model(self, qid, role, tag, payload):
+        if self.c.get("cli_unavailable"):
+            return dict(code=127, out="", error="CLI модели не запущен", id="")
+        if self.production:
+            payload = dict(payload, production_case=True)
         return await self.c.attempt(
             qid,
             tag,
@@ -95,6 +131,19 @@ class Coordinator:
             },
         )
 
+    def permitted(self, name, job):
+        if not getattr(self, "production", False):
+            return True
+        source = self.sources.get(name)
+        if not source:
+            return False
+        spec = self.catalog.get(name, {}).get("tools", {}).get(job.get("tool"))
+        if name in self.structural_sql and self.structural_sql[name][1] == job:
+            spec = self.structural_sql[name][0]
+        if job.get("action") == "describe" and not spec:
+            return False
+        return self.scope.allowed(source, job, spec)
+
     async def action(
         self,
         qid,
@@ -109,6 +158,23 @@ class Coordinator:
         transport=None,
     ):
         source = self.sources[name]
+        if self.production:
+            if not self.permitted(name, job):
+                return dict(code=77, out="", error="Вне режима данных", id="", version="")
+            if source["kind"] == "mcp":
+                source = dict(source, _production=True)
+        if source["kind"] == "mcp" and job["action"] == "describe":
+            source = dict(
+                source, _catalog_tool=self.catalog.get(name, {}).get("tools", {}).get(job["tool"])
+            )
+        if source["kind"] == "mcp" and job.get("tool", "").startswith("code_graph_"):
+            query = next(
+                (x["quote"] for x in self.c.questions() if x["id"] == qid),
+                self.c.get("initial_query", ""),
+            )
+            source = dict(
+                source, _graph_query=self.scope.initial(query) if self.production else query[:1200]
+            )
         root = str(self.repos / name) if source["kind"] == "git" else None
         version = (
             source_version
@@ -118,6 +184,7 @@ class Coordinator:
         intent = {
             "source": name,
             "source_label": source.get("description", name) if source["kind"] == "git" else name,
+            **({"local_attachment": True} if source.get("attachment") else {}),
             "action": job,
             "predictions": predictions or [],
             "hypotheses": hypotheses or [],
@@ -141,6 +208,9 @@ class Coordinator:
     async def source(self, name, initial):
         s = self.sources[name]
         kind = s["kind"]
+        if self.production and boundary.excluded(s):
+            self.excluded[name] = "история тестового контура"
+            return
         entry = {
             "kind": kind,
             "role": s.get("role", ""),
@@ -149,27 +219,69 @@ class Coordinator:
         if kind == "mcp" and s.get("read_tool"):
             entry["read_document"] = s["read_tool"]
         self.catalog[name] = entry
+        if s.get("attachment"):
+            entry["description"] = (
+                "Локальная выгрузка из обращения. lookup по ключу, например operation=... attempt=..."
+            )
+            entry["version"] = s["version"]
         if kind == "git":
             entry["description"] = s.get("description", name)
             entry["checks"] = list(s.get("checks", {}))
             entry["checkout"] = "при первом чтении или тесте"
-        elif kind == "mcp" and not s.get("tool"):
-            result = await self.action("*", "discover-" + name, name, {"action": "discover"})
+        elif kind == "mcp" and (self.production or not s.get("tool")):
+            result = await (
+                self.discovering.pop(name, None)
+                or self.action("*", "discover-" + name, name, {"action": "discover"})
+            )
             if result["code"]:
-                self.reasons[name] = result["error"]
+                entry["tools"] = {}
+                self.reasons[name] = (
+                    result["error"] or f"Ошибка получения каталога · {result['id']}"
+                )
                 return
             entry["tools"] = result.get("tools", {})
+            if self.production:
+                tools = entry["tools"]
+                adapters = [
+                    (spec, job)
+                    for t, spec in tools.items()
+                    if (job := stand.catalog_job(s, t, spec))
+                ]
+                if len(adapters) == 1:
+                    self.structural_sql[name] = adapters[0]
+                entry["tools"] = {
+                    t: spec
+                    for t, spec in tools.items()
+                    if (not s.get("tool") or t in (s["tool"], s.get("read_tool")))
+                    and stand.tool_allowed(s, t, spec)
+                }
+                if entry.get("read_document") not in entry["tools"]:
+                    entry.pop("read_document", None)
+                omitted = len(tools) - len(entry["tools"])
+                if omitted:
+                    self.excluded[name] = (
+                        f"исключено инструментов по назначению или схеме · {omitted}"
+                    )
+                    if not entry["tools"]:
+                        return
             if not entry["tools"]:
                 self.reasons[name] = "Сервер не объявил доступных инструментов чтения"
-            job = seed_call(s["server"], entry["tools"], initial)
-            if job:
+            if not s.get("auto_reads", True):
+                return
+            if s.get("tool"):
+                if stand.category(s, s["tool"]) not in {"kb", "graph"}:
+                    return
+                job = boundary.legacy(s, {"action": "search", "query": initial})
+            else:
+                job = seed_call(s["server"], entry["tools"], initial)
+            if job and self.permitted(name, job):
                 result = await self.action("*", "index-" + name, name, job)
                 self.observe(name, result)
                 if job["tool"] == "code_graph_search" and "kb_search" in entry["tools"]:
                     kb = seed_call(s["server"], {"kb_search": entry["tools"]["kb_search"]}, initial)
                     if kb:
                         await self.action("*", "kb-index-" + name, name, kb)
-        elif kind in KB and s.get("role") != "history":
+        elif kind in KB and s.get("role") != "history" and s.get("auto_reads", True):
             r = await self.action(
                 "*", "index-" + name, name, {"action": "search", "query": initial}
             )
@@ -180,6 +292,13 @@ class Coordinator:
     def observe(self, name, result):
         if result["code"]:
             return
+        if result.get("intent", {}).get("action", {}).get("action") in {
+            "search",
+            "call",
+            "lookup",
+            "read",
+        }:
+            self.reasons.pop(name, None)
         candidates = result.get("repositories", {})
         if self.sources[name]["kind"] == "graph_http":
             try:
@@ -225,12 +344,15 @@ class Coordinator:
                 tag = "clone-" + name
                 if address:
                     label = self.catalog[name].get("description") or name
-                    if not self.c.ssh_key or self.key_needed:
+                    key = transport_key(self.c, address)
+                    if not key or self.key_needed:
                         raise KeyRequired(label)
-                    transport = dict(source, url=address, ssh_key=self.c.ssh_key)
+                    transport = dict(source, url=address, ssh_key=key)
                     tag += "-" + str(self.c.get("key_attempt", 0))
                 result = await self.action("*", tag, name, {"action": "clone"}, transport=transport)
                 self.checkout_result(name, result)
+                if address and not result["code"]:
+                    record_key(self.c, address, key, True)
                 if (
                     address
                     and result["code"]
@@ -240,6 +362,7 @@ class Coordinator:
                         re.I,
                     )
                 ):
+                    record_key(self.c, address, key, False)
                     self.key_needed = label
                     raise KeyRequired(label)
                 if result["code"]:
@@ -247,13 +370,21 @@ class Coordinator:
 
     def history(self, name, action):
         s = self.sources[name]
+        if getattr(self, "production", False):
+            return (
+                s["kind"] == "history_files"
+                and s.get("attachment") is True
+                and action.get("action") == "lookup"
+                and action.get("query") != "@fields"
+            )
         if s["kind"] == "history_files" or s.get("role") == "history":
             return True
         return (
             s["kind"] == "mcp"
             and action.get("action") == "call"
             and (
-                historical(s["server"], action["tool"])
+                action["tool"] in s.get("history_tools", [])
+                or historical(s["server"], action["tool"])
                 or self.catalog[name]
                 .get("tools", {})
                 .get(action["tool"], {})
@@ -265,7 +396,10 @@ class Coordinator:
         ticket = (self.c.path / "ticket.md").read_text()
         questions, queries = [], []
         for i, block in enumerate(split_text(ticket)):
-            r = await self.model("*", "split", f"split-{i}", {"ticket": block})
+            payload = {"ticket": block}
+            if self.c.get("operator_prompt"):
+                payload["operator_prompt"] = self.c.get("operator_prompt")[:4000]
+            r = await self.model("*", "split", f"split-{i}", payload)
             data = object_result(r)
             candidates = data.get("questions")
             valid = []
@@ -293,6 +427,7 @@ class Coordinator:
             if not valid or (isinstance(candidates, list) and len(valid) != len(candidates)):
                 valid.append(
                     {
+                        "passive_split": not valid,
                         "quote": block,
                         "goal": "incident",
                         "operation": "",
@@ -302,7 +437,11 @@ class Coordinator:
                         "observed": "см. цитату",
                         "criterion": "установить причину",
                         "warning": "декомпозиция неполна: "
-                        + (r["error"] or "CLI не вернул все дословные цитаты"),
+                        + (
+                            "использована исходная жалоба целиком"
+                            if self.adaptive
+                            else r["error"] or "CLI не вернул все дословные цитаты"
+                        ),
                     }
                 )
             for q in valid:
@@ -323,6 +462,12 @@ class Coordinator:
                 missing="",
                 repeats=0,
             )
+            if self.adaptive:
+                # A terse split often drops the requested symbol and tool on the next line.
+                # Never attach the other questions' IDs or use hints as primary evidence.
+                text = ticket if len(questions) == 1 else q["quote"]
+                hint = self.c.get("operator_prompt", "")
+                q["code_hints"] = (text + "\n" + hint).strip()
             self.c.save(q)
             self.c.event(q["id"], q["quote"][:200])
         self.c.put(
@@ -341,6 +486,8 @@ class Coordinator:
             r = self.c.receipt(row)
             if r:
                 intent = json.loads(row["intent"])
+                if not self.permitted(intent["source"], intent["action"]):
+                    continue
                 hits = r.get("graph_hits", [])
                 if (
                     self.sources.get(intent["source"], {}).get("kind") == "graph_http"
@@ -370,6 +517,9 @@ class Coordinator:
                         owner=row["q"],
                         repositories=list(r.get("repositories", {})),
                         code_ref=r.get("code_ref"),
+                        java_links=r.get("java_links", []),
+                        java_status=r.get("java_status", ""),
+                        java_guards=r.get("java_guards", []),
                     )
                 )
         return items
@@ -394,6 +544,27 @@ class Coordinator:
                     "local",
                 )
             },
+            **(
+                {
+                    "guided": True,
+                    "diagnosis": diagnosis.view(q.get("diagnosis"), q["round"]),
+                    "data_path": q.get("data_path"),
+                    "replay": counterfactual.view(q),
+                }
+                if getattr(self, "guided", False) and q["goal"] == "incident"
+                else {}
+            ),
+            **(
+                {
+                    "adaptive": True,
+                    "access": initiative.access(evidence),
+                    "operator_prompt": self.c.get("operator_prompt", "")[:4000],
+                    "code_hints": q.get("code_hints", "")[-2500:],
+                    "schema_gaps": q.get("schema_gaps", []),
+                }
+                if getattr(self, "adaptive", False)
+                else {}
+            ),
             "ticket_context": self.c.get("ticket_context", "")[:1800],
             "catalog": self.model_catalog(),
             "unavailable": self.reasons,
@@ -419,6 +590,8 @@ class Coordinator:
         # Keep names and required arguments visible even for large MCP installations.
         catalog = {}
         for name, entry in self.catalog.items():
+            if getattr(self, "production", False) and entry.get("tools") == {}:
+                continue
             if "tools" not in entry:
                 catalog[name] = entry
                 continue
@@ -444,6 +617,9 @@ class Coordinator:
         if name not in self.catalog:
             raise ValueError("выберите источник из каталога")
         kind = self.sources[name]["kind"]
+        if getattr(self, "production", False) and kind == "mcp":
+            raw = boundary.legacy(self.sources[name], raw)
+            act = raw["action"] if "action" in raw else ""
         rules = {
             "files": {"search", "read"},
             "git": {"search", "read", "test"},
@@ -532,6 +708,39 @@ class Coordinator:
         """Check evidence provenance and precommitted predictions before requesting semantic review."""
         if not isinstance(d, dict):
             raise ValueError("нет структуры вывода")
+        if d.get("kind") == "attempts":
+            parts = d.get("attempts")
+            if (
+                not active.multi_attempt(q)
+                or not phrase(d, "summary")
+                or not isinstance(parts, list)
+            ):
+                raise ValueError("Нужны привязанные к операции попытки и общий вывод")
+            required = set(q["active"]["attempts"])
+            validated = []
+            for part in parts:
+                if not isinstance(part, dict) or part.get("kind") not in ("incident", "trace"):
+                    raise ValueError("Нужно отдельное подтверждение каждой попытки")
+                attempt = phrase(part, "attempt")
+                if attempt not in required or phrase(part, "operation") != q["operation"]:
+                    raise ValueError("Чужая операция, попытка или повтор")
+                required.remove(attempt)
+                validated.append(self.decide(active.scoped_question(q, attempt), part))
+            if required:
+                raise ValueError("Не все попытки проверены")
+            return dict(
+                kind="attempts",
+                summary=phrase(d, "summary"),
+                attempts=validated,
+                operation=q["operation"],
+                evidence=validated[0]["evidence"],
+                quote=validated[0]["quote"],
+            )
+        if d.get("kind") in ("trace", "incident"):
+            if q.get("data_path", {}).get("binding", {}).get("ambiguous"):
+                raise ValueError("Разные операции связаны с исходным ключом. Уточните привязку.")
+            if d.get("hypothesis_id") in (counterfactual.view(q) or {}).get("contradicted", []):
+                raise ValueError("Контрфактический тест противоречит прогнозу версии")
         active.check_conclusion(q, d)
         table = {r["id"]: r for r in self.c.rows(q["id"])}
 
@@ -550,7 +759,12 @@ class Coordinator:
             quote = phrase(obj, "quote", 1200)
             if not res or res["code"] or not quote or quote not in res["out"]:
                 raise ValueError("цитата не найдена в успешном выводе")
-            return row, res, json.loads(row["intent"])
+            intent = json.loads(row["intent"])
+            if not self.permitted(intent["source"], intent["action"]):
+                raise ValueError("Артефакт другого контура не доказывает событие")
+            if intent.get("artifact", "").startswith("replay:"):
+                raise ValueError("Вспомогательный повтор не является доказательством инцидента")
+            return row, res, intent
 
         if d.get("kind") == "implementation":
             row, res, intent = cited(d.get("code"))
@@ -610,6 +824,12 @@ class Coordinator:
         ):
             raise ValueError("проверка не различила две заранее записанные версии")
         rule, _, rule_intent = cited(d.get("rule"))
+        if getattr(self, "production", False):
+            src = self.sources[rule_intent["source"]]
+            if src["kind"] == "mcp" and stand.category(
+                src, rule_intent["action"].get("tool")
+            ) not in {"kb", "code"}:
+                raise ValueError("Схема или граф не подтверждает бизнес-правило")
         if self.sources[rule_intent["source"]]["kind"] not in KB | {"git"} or rule["kind"] not in {
             "search",
             "read",
@@ -649,20 +869,43 @@ class Coordinator:
                 ):
                     raise ValueError("нужны тест обработчика и отдельный контроль на том же SHA")
             if kind in {"incident", "trace"}:
+                from . import provenance
+
                 hr, hr_result, hi = cited(d.get("history"))
                 h = d["history"]["quote"]
-
                 operation = q["operation"] or phrase(d, "operation")
                 attempt = q["attempt"] or phrase(d, "attempt")
+                if (q["operation"] and d.get("operation", operation) != operation) or (
+                    q["attempt"] and d.get("attempt", attempt) != attempt
+                ):
+                    raise ValueError("Указана другая операция или попытка")
+                chain = q.get("data_path", {}).get("binding", {})
+                if chain:
+                    # Re-read the coordinator's journal. A later receipt can
+                    # invalidate a link even when q already holds both IDs.
+                    _, _, _, truncated, current = itinerary.facts(self, q)
+                    if (
+                        truncated
+                        or current.get("ambiguous")
+                        or current.get("operation") != operation
+                        or not current.get("ids")
+                        or any(
+                            current.get(k) != chain.get(k) for k in ("operation", "anchor", "ids")
+                        )
+                    ):
+                        raise ValueError(
+                            "История не подтверждает однозначную цепочку идентификаторов"
+                        )
+                anchor = None
                 if not q["operation"] or not q["attempt"]:
-                    anchor = q["operation"] or phrase(d, "anchor")
+                    anchor = chain.get("anchor") or q["operation"] or phrase(d, "anchor")
                     ticket = (self.c.path / "ticket.md").read_text()
                     if (
                         not anchor
-                        or anchor not in ticket
                         or len(anchor) < 3
                         or not re.search(r"\d", anchor)
-                        or anchor not in h
+                        or not re.search(r"(?<![\w-])" + re.escape(anchor) + r"(?![\w-])", ticket)
+                        or (anchor not in h and not chain)
                     ):
                         raise ValueError(
                             "Свяжите найденные ID с идентификатором из жалобы в той же записи аудита"
@@ -680,6 +923,28 @@ class Coordinator:
                     raise ValueError("нужна запись конкретной операции, попытки и SHA")
                 if ledger:
                     active.check_history(self, q, hr_result, sha, d)
+                else:
+                    source = self.sources[hi["source"]]
+                    repo = code_intent["source"]
+                    service = self.sources[repo].get(
+                        "service", repo if code_row["kind"] == "read" else None
+                    )
+                    marker = (
+                        next((p for p in ps if p in res["out"]), None) if kind == "trace" else None
+                    )
+                    if not provenance.matches_history(
+                        hr_result,
+                        source,
+                        operation,
+                        attempt,
+                        sha,
+                        service,
+                        quote=h,
+                        anchor=None if chain else anchor,
+                        marker=marker,
+                        unique_attempt=not q["attempt"],
+                    ):
+                        raise ValueError("Нужны согласованные поля одной записи исходной попытки")
                 if kind == "trace" and hr["id"] != row["id"]:
                     raise ValueError("трассировка должна быть различающей проверкой")
         else:
@@ -698,7 +963,7 @@ class Coordinator:
             fields.update(k for k in ("operation", "attempt", "anchor") if k in d)
         return {key: d[key] for key in fields}
 
-    async def checks(self, q, reply, *, batch=2, receipts=None):
+    async def checks(self, q, reply, *, batch=2, receipts=None, exploratory=False):
         found = False
         for h in reply.get("hypotheses", []) if isinstance(reply.get("hypotheses"), list) else []:
             if isinstance(h, str) and h[:400] not in q["hypotheses"]:
@@ -712,6 +977,8 @@ class Coordinator:
         todo = []
         waiting = None
         options = reply.get("checks", [])
+        if getattr(self, "adaptive", False):
+            options = initiative.canonical(options, self.catalog)
         for raw in search_policy.ordered(options, q, prior.values(), self.catalog):
             if len(todo) >= batch or time.time() >= self.c.deadline:
                 break
@@ -720,15 +987,27 @@ class Coordinator:
                 break
             try:
                 name = phrase(raw, "source") if isinstance(raw, dict) else ""
+                if (
+                    getattr(self, "production", False)
+                    and name in self.sources
+                    and raw.get("action") == "test"
+                    and self.scope.contains([raw.get("input"), raw.get("files")])
+                ):
+                    raise ValueError("Для теста нужны синтетические реквизиты")
                 if self.sources.get(name, {}).get("kind") == "git" and raw.get("action") in (
                     "read",
                     "search",
                     "test",
                 ):
                     await self.checkout(name)
-                name, job, pred, hyps, art = self.normalize(raw)
+                name, job, pred, hyps, art = self.normalize(raw, exploratory=exploratory)
+                if not self.permitted(name, job):
+                    raise ValueError(
+                        "На тестовом стенде разрешена только структура без реквизитов обращения"
+                    )
                 if (
                     job["action"] == "lookup"
+                    and not self.sources[name].get("attachment")
                     and q["operation"]
                     and q["operation"] not in job["query"]
                 ):
@@ -789,7 +1068,7 @@ class Coordinator:
                     q["notes"].append("Исчерпан бюджет инструментальных проверок")
                     break
                 prior[key] = {"round": q["round"]}
-                for h in hyps:
+                for h in [] if art.startswith("replay:") else hyps:
                     if h not in q["hypotheses"]:
                         q["hypotheses"].append(h)
                 todo.append(
@@ -807,7 +1086,8 @@ class Coordinator:
             except KeyRequired as exc:
                 waiting = exc
             except (ValueError, OSError) as exc:
-                q["notes"].append(str(exc))
+                if str(exc) not in q["notes"][-4:]:
+                    q["notes"].append(str(exc))
         if todo:
             results = await asyncio.gather(*todo)
             if receipts is not None:
@@ -863,20 +1143,38 @@ class Coordinator:
         q["pin"] = list(dict.fromkeys(q.get("pin", []) + extra))[-8:]
 
     async def specialists(self, q, *, deferred=None):
-        if self.legacy:
+        if self.legacy or getattr(self, "c", {}).get("cli_unavailable"):
+            return False
+        adaptive = getattr(self, "adaptive", False)
+        if (
+            adaptive
+            and (q.get("passive_split") or q.get("passive_plan"))
+            and not q.get("delegate")
+            and not q.get("assigned")
+        ):
             return False
         ctx = self.context(q)
         n = q["round"]
         # A new service, schema or checkout unlocks a subsequent, focused assignment.
         domains = ["knowledge", "graph"]
         if q["goal"] != "rule":
-            domains.extend(["logs", "data", "code", "test_engineer"])
+            if not getattr(self, "production", False):
+                domains.append("logs")
+            domains.extend(["data", "code", "test_engineer"])
         assigned = q.get("assigned", {})
         if self.cfg.get("speculation", True) and (n == 0 or q.get("stalls")):
             domains.append("speculator")
         roles = {}
         for role in domains:
             catalog = catalog_for(role, ctx["catalog"])
+            if adaptive:
+                catalog = {
+                    k: v
+                    for k, v in catalog.items()
+                    if not (v["kind"] == "mcp" and k in self.reasons)
+                }
+                if q.get("idle_roles", {}).get(role) == digest([catalog, ctx.get("access")]):
+                    continue
             if not catalog:
                 continue
             if role == "data" and not any(
@@ -926,16 +1224,23 @@ class Coordinator:
                 reply = object_result(result)
                 self.pin(q, reply)
                 checks = reply.get("checks", [])
+                if adaptive:
+                    checks = initiative.canonical(checks, catalog)
                 if isinstance(checks, list):
                     reply["checks"] = [v for v in checks if allowed_check(role, v, catalog)]
                 if deferred is not None and role == "test_engineer" and isinstance(checks, list):
                     deferred.extend(v for v in reply["checks"] if v.get("action") == "test")
                     reply["checks"] = [v for v in reply["checks"] if v.get("action") != "test"]
                 try:
-                    if role == "speculator":
-                        progress |= await self.checks(q, reply, batch=1)
-                    else:
-                        progress |= await self.checks(q, reply)
+                    gained = (
+                        await self.checks(q, reply, batch=1)
+                        if role == "speculator"
+                        else await self.checks(q, reply)
+                    )
+                    progress |= gained
+                    if adaptive and not gained and not reply.get("checks"):
+                        signature = digest([catalog, ctx.get("access")])
+                        q.setdefault("idle_roles", {})[role] = signature
                 except KeyRequired as exc:
                     pending = exc
         finally:
@@ -957,16 +1262,24 @@ class Coordinator:
             owned = [e for e in evidence if e["owner"] == q["id"]]
             if len(owned) >= self.cfg["checks_per_question"] or time.time() >= self.c.deadline:
                 break
+            # Once the specified branch is measured, look for the actual attempt.
+            # Broad caller expansion from the test helper only rediscovers the same file.
+            measured = (q.get("active") or {}).get("design_source") == "fixture" and any(
+                t.get("supported") for t in q["active"].get("trials", [])
+            )
             raw = (
                 active.revision_read(q, owned)
                 or active.coverage_read(q, owned)
-                or routing.next_step(
-                    self.catalog,
-                    self.sources,
-                    evidence,
-                    q,
-                    self.c.get("initial_query"),
-                    fallback=fallback,
+                or (
+                    not measured
+                    and routing.next_step(
+                        self.catalog,
+                        self.sources,
+                        evidence,
+                        q,
+                        self.c.get("initial_query"),
+                        fallback=fallback,
+                    )
                 )
             )
             if not raw:
@@ -1058,8 +1371,24 @@ class Coordinator:
     async def rounds(self, q):
         while q["round"] < self.cfg["rounds"] and time.time() < self.c.deadline:
             n = q["round"]
+            guided = getattr(self, "guided", False) and q["goal"] == "incident"
+            if guided:
+                itinerary.refresh(self, q)
             try:
-                advanced = await self.navigate(q)
+                advanced = False
+                adaptive = getattr(self, "adaptive", False)
+                if getattr(self, "production", False) and q["goal"] == "incident":
+                    advanced |= await local_history.collect(self, q)
+                    if n == 0:
+                        advanced |= await metadata.collect(self, q)
+                        advanced |= await metadata.fallback(self, q)
+                    if guided:
+                        itinerary.refresh(self, q)
+                if adaptive:
+                    advanced |= await initiative.read(self, q)
+                if guided and q["data_path"].get("route"):
+                    advanced |= await itinerary.advance(self, q)
+                advanced |= await self.navigate(q)
             except KeyRequired:
                 # Preserve independent audit/DB results even when the checkout must wait.
                 await self.specialists(q)
@@ -1067,12 +1396,22 @@ class Coordinator:
             proactive = self.active and q["goal"] == "incident"
             deferred = [] if proactive else None
             advanced |= await self.specialists(q, deferred=deferred)
+            if guided and not q["data_path"]["steps"]:
+                advanced |= await itinerary.advance(self, q)
             advanced |= await self.navigate(q)
+            if adaptive:
+                advanced |= await initiative.read(self, q)
             q["code_status"] = self.code_status(q)
             if proactive:
                 advanced |= await active.advance(self, q)
+                if guided and not active.multi_attempt(q):
+                    advanced |= await counterfactual.advance(self, q)
             if deferred and not q.get("active", {}).get("trials"):
                 advanced |= await self.checks(q, {"checks": deferred})
+            if guided:
+                itinerary.refresh(self, q)
+            if adaptive:
+                self.update_flow(q)
             ctx = self.context(q)
             plan = await self.model(q["id"], "plan", f"plan-{n}", ctx)
             reply = object_result(plan)
@@ -1086,10 +1425,12 @@ class Coordinator:
                 if isinstance(delegates, list)
                 else []
             )
-            if plan["code"]:
-                q["notes"].append(plan["error"])
+            if plan["code"] and not self.c.get("cli_unavailable"):
+                q["notes"].append(
+                    plan["error"] if not adaptive else f"Ответ планировщика отклонён · {plan['id']}"
+                )
             missing = phrase(reply, "missing")
-            if missing:
+            if missing and not (adaptive and initiative.denial(missing)):
                 q["missing"] = missing
             d = reply.get("decision")
             need_review = False
@@ -1102,16 +1443,28 @@ class Coordinator:
                     need_review = True
                 else:
                     # Include cited fragments even if an older check left the short context.
-                    refs = [d.get("evidence")] + [
-                        v.get("id") for v in d.values() if isinstance(v, dict)
-                    ]
+                    pieces = [d, *d.get("attempts", [])]
+                    refs = [part["evidence"] for part in pieces]
+                    refs.extend(
+                        v.get("id") for part in pieces for v in part.values() if isinstance(v, dict)
+                    )
+                    refs.extend(q.get("data_path", {}).get("binding", {}).get("ids", []))
                     audit = []
                     for row in self.c.rows(q["id"]):
                         if row["id"] in refs:
                             r = self.c.receipt(row)
-                            quotes = [d.get("quote", ""), d.get("control", "")] + [
-                                v.get("quote", "") for v in d.values() if isinstance(v, dict)
+                            quotes = [
+                                part.get(k, "") for part in pieces for k in ("quote", "control")
                             ]
+                            quotes.extend(
+                                v.get("quote", "")
+                                for part in pieces
+                                for v in part.values()
+                                if isinstance(v, dict)
+                            )
+                            quotes.extend(
+                                q.get("data_path", {}).get("binding", {}).get("values", [])
+                            )
                             lines = r["out"].splitlines()
                             audit.append(
                                 {
@@ -1178,9 +1531,59 @@ class Coordinator:
                         )
                         if verdict.get("checks"):
                             reply = verdict
-            progress = await self.checks(q, reply) or advanced
-            if not progress:
+            planned = await self.checks(q, reply)
+            progress = planned or advanced
+            if adaptive and not planned and (not d or need_review):
+                q["passive_plan"] = True
+                before = len(self.evidence(q))
+                progress |= await initiative.read(self, q, fallback=True)
+                if not progress or len(self.evidence(q)) > before:
+                    progress |= await self.navigate(q, fallback=True)
+                if (
+                    not q.get("active")
+                    and not self.c.get("cli_unavailable")
+                    and (not progress or initiative.denial(missing) or q.get("schema_gaps"))
+                    and not q.get("repaired")
+                    and sum(e["owner"] == q["id"] for e in self.evidence(q))
+                    < self.cfg["checks_per_question"]
+                ):
+                    prompt = initiative.repair(self, q)
+                    if prompt and time.time() < self.c.deadline:
+                        self.c.event(
+                            q["id"], "Запрашиваю одну исправленную проверку по схеме и журналу"
+                        )
+                        repair = await self.model(
+                            q["id"], "plan", f"repair-{n}", dict(self.context(q), repair=prompt)
+                        )
+                        fixed = object_result(repair)
+                        changed = await self.checks(q, fixed, batch=1)
+                        if changed:
+                            q.pop("passive_plan", None)
+                            q["repaired"] = True
+                            progress = True
+                        elif phrase(fixed, "missing") and not initiative.denial(
+                            phrase(fixed, "missing")
+                        ):
+                            q["missing"] = phrase(fixed, "missing")
+            elif not progress:
                 progress = await self.navigate(q, fallback=True)
+            elif planned:
+                q.pop("passive_plan", None)
+            if (
+                adaptive
+                and q.get("passive_plan")
+                and not progress
+                and not d
+                and not (q.get("active") or {}).get("pending")
+                and (
+                    q.get("passive_split")
+                    or not any(e.get("checks") for e in self.catalog.values())
+                    or q.get("experiment_count")
+                )
+            ):
+                q["round"] += 1
+                self.c.save(q)
+                break
             if not progress and not q.get("active"):
                 progress = await self.experiment(q)
             if (
@@ -1195,7 +1598,9 @@ class Coordinator:
                     dict(self.context(q), task="Предложи различающую проверку в другом источнике."),
                 )
                 other = object_result(review)
-                if phrase(other, "missing"):
+                if phrase(other, "missing") and not (
+                    adaptive and initiative.denial(phrase(other, "missing"))
+                ):
                     q["missing"] = phrase(other, "missing")
                 progress = await self.checks(q, other)
             q["round"] += 1
@@ -1222,6 +1627,11 @@ class Coordinator:
             else "После смены маршрута новых результатов нет"
         )
         self.c.event(q["id"], q["stop"] + " · " + q["code_status"])
+        if getattr(self, "adaptive", False):
+            if initiative.denial(q["missing"]):
+                q["missing"] = ""
+            if q.get("schema_gaps") and not q.get("active"):
+                q["missing"] = q["schema_gaps"][0]
         if q["local"]:
             q["missing"] = (
                 q.get("missing")
@@ -1235,11 +1645,70 @@ class Coordinator:
             )
         if q.get("active"):
             q["missing"] = active.missing(q)
+        if getattr(self, "guided", False) and q["goal"] == "incident":
+            # The last plan may have delivered the very first useful receipt.
+            itinerary.refresh(self, q)
+            next_fact = itinerary.next_observation(q)
+            if next_fact and (
+                q.get("data_path", {}).get("binding", {}).get("ambiguous")
+                or (
+                    not q.get("active")
+                    and not q.get("local")
+                    and (
+                        not q.get("missing")
+                        or q["missing"] == q.get("criterion")
+                        or q["missing"].lower().strip(". ")
+                        in {"мало данных", "недостаточно данных", "установить причину"}
+                    )
+                )
+            ):
+                q["missing"] = next_fact
+        if getattr(self, "adaptive", False):
+            self.update_flow(q)
+            if initiative.denial(q["missing"]) or q["missing"].strip(". ").lower() in {
+                "установить причину",
+                "мало данных",
+                "недостаточно данных",
+            }:
+                q["missing"] = initiative.next_fact(q, self.evidence(q), self.reasons)
+        if getattr(self, "production", False) and q["goal"] == "incident":
+            q["missing"] = boundary.gap(
+                q, any(src.get("attachment") for src in self.sources.values())
+            )
         self.c.save(q)
         self.c.event(q["id"], "Частичный результат · " + q["missing"])
 
+    def update_flow(self, q):
+        evidence = self.evidence(q)
+        scoped = [e for e in evidence if e["owner"] == q["id"]]
+        data = [e for e in evidence if experiments.meaningful(e)]
+        history = [
+            e
+            for e in data
+            if e["owner"] == q["id"]
+            and e["action"].get("query") != "@fields"
+            and e["action"]["action"] in {"lookup", "call"}
+            and self.history(e["source"], e["action"])
+        ]
+        reads = [e for e in scoped if routing.read_target(e)]
+        tests = [e for e in scoped if e["action"]["action"] == "test"]
+        flow = {
+            "checks": len(scoped),
+            "limit": self.cfg["checks_per_question"],
+            "calls": sum(e["action"]["action"] == "call" for e in evidence),
+            "records": len(history),
+            "files": len(reads),
+            "tests": len(tests),
+            "test_errors": sum(bool(e["code"]) for e in tests),
+            "repairs": sum(":repair-" in row["tag"] for row in self.c.rows(q["id"])),
+        }
+        if q.get("flow") != flow:
+            q["flow"] = flow
+            self.c.save(q)
+            self.c.event(q["id"], initiative.progress(flow))
+
     async def write_summary(self):
-        if self.legacy or time.time() >= self.c.deadline:
+        if self.legacy or time.time() >= self.c.deadline or self.c.get("cli_unavailable"):
             return
         items = {}
         for q in self.c.questions():
@@ -1252,7 +1721,9 @@ class Coordinator:
                 "missing": q["missing"],
                 "references": refs,
             }
-        reply = object_result(await self.model("*", "writer", "summary", {"results": items}))
+        reply = {}
+        if not self.adaptive or any(item["references"] for item in items.values()):
+            reply = object_result(await self.model("*", "writer", "summary", {"results": items}))
         order = []
         highlights = {}
         if isinstance(reply.get("sections"), list):
@@ -1276,6 +1747,9 @@ class Coordinator:
     async def run(self):
         if not self.legacy and self.c.get("instructions") not in {
             PROMPT_REV,
+            ADAPTIVE_REV,
+            DIAGNOSIS_REV,
+            ATTACH_REV,
             SEARCH_REV,
             ACTIVE_REV,
             EXPERIMENT_REV,
@@ -1290,6 +1764,18 @@ class Coordinator:
             await self.c.recover()
         if not self.c.get("split_done"):
             self.c.stage("Разбор жалобы")
+            if self.adaptive and self.cfg.get("workers", 1) > 1:
+                # The model does not authorize or launch MCP. Start catalogue queries
+                # concurrently with decomposition, even if the CLI later times out.
+                self.discovering = {
+                    name: asyncio.create_task(
+                        self.action("*", "discover-" + name, name, {"action": "discover"})
+                    )
+                    for name, s in self.sources.items()
+                    if s["kind"] == "mcp"
+                    and not s.get("tool")
+                    and not (self.production and boundary.excluded(s))
+                }
             await self.start()
         await self.open_sources()
         if not self.legacy and self.cfg.get("memory", True):
@@ -1298,8 +1784,16 @@ class Coordinator:
                 memory.load_experience, self.c.path.parent, self.cfg, self.c.path
             )
         self.c.stage("Проверка гипотез по вопросам")
+        if self.adaptive:
+            live = sum(len(e.get("tools", {})) for e in self.catalog.values())
+            self.c.event(
+                "*",
+                f"Каталог MCP · инструментов чтения {live} · ошибок подключения {len(self.reasons)}",
+            )
         await asyncio.gather(*(self.investigate(q) for q in self.c.questions()))
         self.c.put("catalog", self.catalog)
+        readings = {e["id"]: e for q in self.c.questions() for e in self.evidence(q)}
+        self.c.put("access", initiative.access(readings.values()))
         self.c.put("unavailable", self.reasons | self.cfg.get("unmapped", {}))
         if self.key_needed:
             self.c.put("ssh_request", self.key_needed)
@@ -1307,10 +1801,20 @@ class Coordinator:
         await self.write_summary()
 
     async def open_sources(self):
+        if self.production:
+            for q in self.c.questions():
+                for key in ("operation", "attempt"):
+                    self.scope.add(q.get(key))
+            self.c.put("initial_query", self.scope.initial(self.c.get("initial_query", "")))
+            self.c.event(
+                "*",
+                "Продакшен · записи только из вложений · стенд для структуры и синтетических тестов",
+            )
         self.c.stage("Поиск по подключённым источникам")
         await asyncio.gather(
             *(self.source(n, self.c.get("initial_query")) for n in list(self.sources))
         )
+        self.c.put("excluded_sources", self.excluded)
         # Rebuild catalogue entries from completed receipts before resuming the next plan.
         for row in self.c.rows():
             if row["kind"] not in {"call", "read", "search", "clone"}:
@@ -1318,7 +1822,7 @@ class Coordinator:
             result = self.c.receipt(row)
             intent = json.loads(row["intent"])
             name = intent["source"]
-            if result and name in self.sources:
+            if result and name in self.sources and self.permitted(name, intent["action"]):
                 if row["kind"] == "clone":
                     self.checkout_result(name, result)
                 else:

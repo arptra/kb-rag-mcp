@@ -1,0 +1,25 @@
+[
+  {"ticket":"По договору D-109 списали дважды", "events":[
+    {"operationId":"P1","attemptId":"A","eventId":"EV","idempotencyKey":"K1","postingId":"X"},
+    {"operationId":"P1","attemptId":"B","eventId":"EV","idempotencyKey":"K2","postingId":"Y"}],
+    "expected":["redelivery","dedup_key"], "deprioritized":["projection"]},
+  {"ticket":"Клиент видит двойное списание в приложении", "events":[
+    {"op":"P2","attempt":"A","postingId":"X"},{"op":"P2","attempt":"B","postingId":"X"}],
+    "expected":["projection"]},
+  {"ticket":"Повторный платёж после таймаута", "events":[
+    {"op":"P3","attempt":"A1","status":"timeout","ack":false},{"op":"P3","attempt":"A2","status":"posted"}],
+    "expected":["retry","posting_retry"]},
+  {"ticket":"Операция пропущена при активации", "events":[
+    {"op":"P4","attempt":"T1","created":"09:59","processed":"10:01","active_from":"10:00"}],
+    "expected":["time_basis"]},
+  {"ticket":"Не применилось событие", "events":[{"op":"P5","attempt":"A1","status":"dlq"}], "expected":["consumer"]},
+  {"ticket":"Деньги не зачислены", "events":[{"op":"P6","attempt":"A1","status":"rolled_back"}],"expected":["rollback"]},
+  {"ticket":"Расхождение процентов из-за округления","expected":["rounding"]},
+  {"ticket":"Отображается прежний статус на витрине","expected":["stale_read"]},
+  {"ticket":"Сумма на дату расчёта неверна","expected":["period"]},
+  {"ticket":"Статус изменился после успешного платежа","events":[
+    {"op":"P7","attempt":"A1","service":"debit","sequence":2,"state":"pending"},
+    {"op":"P7","attempt":"A1","service":"debit","sequence":1,"state":"posted"}],"expected":["ordering"]},
+  {"ticket":"Задержка публикации","events":[{"op":"P8","attempt":"A1","status":"unsent"}],"expected":["outbox"]},
+  {"ticket":"Требуется расшифровка названия продукта","exclude":["dedup_key","projection","retry","posting_retry","timeout","guard"]}
+]

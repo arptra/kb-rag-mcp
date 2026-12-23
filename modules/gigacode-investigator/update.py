@@ -14,7 +14,8 @@ import zipapp
 import zipfile
 from pathlib import Path
 
-from install import MARKER, apply_files, build, command_files, stage_commands
+import chat_install
+from install import MARKER, apply_files, build, command_files, default_commands, stage_commands
 
 
 def command_file(directory):
@@ -61,12 +62,25 @@ def linked_binary(command):
 
 
 def locate(args):
-    command = (
-        None
-        if args.cli_only
-        else command_file(args.commands_dir or os.environ.get("INVESTIGATE_COMMANDS_DIR"))
-    )
+    project = getattr(args, "chat_project", None)
     binary = args.bin_dir.expanduser().resolve() / "investigate" if args.bin_dir else None
+    if project and not (args.commands_dir / "investigate.md").exists():
+        # A previous global or CLI-only install can acquire project commands
+        # without modifying the existing global command set.
+        command = None
+        if not binary:
+            global_command = default_commands().expanduser() / "investigate.md"
+            binary = (
+                linked_binary(global_command)
+                if global_command.is_file()
+                else Path.home() / ".local/bin/investigate"
+            )
+    else:
+        command = (
+            None
+            if args.cli_only
+            else command_file(args.commands_dir or os.environ.get("INVESTIGATE_COMMANDS_DIR"))
+        )
     if command:
         print("Команда /investigate:", command)
         target = linked_binary(command)
@@ -75,7 +89,7 @@ def locate(args):
                 f"Команда указывает на {target}. Уберите --bin-dir или проверьте путь."
             )
         binary = target
-    elif not args.cli_only:
+    elif not args.cli_only and not project:
         raise ValueError(
             "Команда /investigate не найдена. Укажите --commands-dir DIR с установленным "
             "investigate.md. Для отдельной установки без команды используйте --cli-only."
@@ -141,6 +155,7 @@ def verify(binary, expected, commands):
         "report",
         "verify",
         "slash",
+        "chat-hook",
     ):
         subprocess.run(
             [str(binary), action, "--help"], stdout=subprocess.DEVNULL, check=True, timeout=15
@@ -148,8 +163,11 @@ def verify(binary, expected, commands):
 
 
 def update(args):
+    chat_install.configure(args)
     binary, command = locate(args)
-    commands = command_files(command.parent if command else None, binary)
+    directory = command.parent if command else args.commands_dir
+    commands = command_files(directory, binary)
+    chat = chat_install.plan(args, binary, directory)
     with tempfile.TemporaryDirectory() as tmp:
         app = Path(tmp) / "investigate"
         build(app)
@@ -167,11 +185,19 @@ def update(args):
                 if path.exists()
                 else f"Будет добавлена команда /{path.stem}."
             )
+        changed = bool(changes) or bool(chat and chat.changed)
+        if chat:
+            print(
+                "Требуется подключить или обновить чат:" if chat.changed else "Чат подключён:",
+                chat.path,
+            )
         if args.check:
-            print("Есть отличия." if changes else "Установка совпадает с этой папкой.")
-            return int(bool(changes))
-        if changes:
+            print("Есть отличия." if changed else "Установка совпадает с этой папкой.")
+            return int(changed)
+        if changed:
             check_idle()
+            if commands:
+                next(iter(commands)).parent.mkdir(parents=True, exist_ok=True)
             backup = Path(tempfile.mkdtemp(prefix="investigate-backup-", dir=binary.parent))
             print("Резервная копия:", backup)
             apply_files(
@@ -179,11 +205,12 @@ def update(args):
                 backup,
                 lambda: verify(binary, expected, commands),
                 originals=[binary, *commands],
+                chat=chat,
             )
         else:
             verify(binary, expected, commands)
-    print("Обновлено и проверено." if changes else "Уже актуально. Проверка пройдена.")
-    if command:
+    print("Обновлено и проверено." if changed else "Уже актуально. Проверка пройдена.")
+    if commands:
         print("Команды:", " ".join("/" + f.stem for f in commands))
         print("Откройте новую сессию GigaCode в каталоге харнеса.")
     path = shutil.which("investigate")
@@ -223,6 +250,7 @@ def main():
         "--cli-only", action="store_true", help="обновить только CLI без /investigate"
     )
     p.add_argument("--bin-dir", type=Path, help="папка установленного investigate")
+    p.add_argument("--chat-project", type=Path, help="подключить чат в проекте GigaCode")
     args = p.parse_args()
     if sys.version_info < (3, 11) or os.name != "posix":
         p.error("Требуются Python 3.11+ и Linux или macOS")

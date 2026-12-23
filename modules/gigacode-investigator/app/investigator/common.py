@@ -77,17 +77,85 @@ def strings(value):
     )
 
 
+def profile_root(file):
+    parent = file.parent
+    return parent.parent if parent.name in {".gigacode", ".qwen"} else parent
+
+
+def mcp_profile(file):
+    """Load an authorized profile, never searching parent directories or cloned repositories."""
+    doc = json.loads(file.read_text(encoding="utf-8-sig"))
+    if not isinstance(doc, dict) or (
+        doc.get("mcp") is not None and not isinstance(doc["mcp"], dict)
+    ):
+        raise ValueError(f"Некорректный профиль MCP: {file}")
+    section = doc.get("mcp") or {}
+    servers = {}
+    for obj, key in (
+        (doc, "mcpServers"),
+        (section, "servers"),
+        (section, "mcpServers"),
+        (doc, "mcp_servers"),
+    ):
+        values = obj.get(key)
+        if values is None:
+            continue
+        if not isinstance(values, dict) or servers.keys() & values.keys():
+            raise ValueError(f"Некорректный или неоднозначный список MCP: {file}")
+        servers.update(values)
+    scopes = []
+    for obj, allowed, excluded in (
+        (section, "allowed", "excluded"),
+        (doc, "allowedMcpServers", "excludedMcpServers"),
+    ):
+        allow = obj.get(allowed)
+        deny = obj.get(excluded, [])
+        if (allow is not None and not strings(allow)) or not strings(deny):
+            raise ValueError(f"Некорректные ограничения серверов MCP: {file}")
+        scopes.append((allow, deny))
+    return servers, scopes
+
+
+def mcp_allowed(name, scopes):
+    return all(
+        (allow is None or any(fnmatch.fnmatchcase(name, pattern) for pattern in allow))
+        and not any(fnmatch.fnmatchcase(name, pattern) for pattern in deny)
+        for allow, deny in scopes
+    )
+
+
+def mcp_enabled(server):
+    return (
+        isinstance(server, dict)
+        and not server.get("disabled")
+        and server.get("enabled", True) is True
+    )
+
+
+def _executable(command, base):
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError("Укажите исполняемый файл")
+    # Keep symlinks, in particular virtual environment Python interpreters.
+    return str(base / Path(command).expanduser()) if "/" in command else command
+
+
 def config(path=None, repo=None):
     path = (path or DEFAULT_CONFIG).expanduser().resolve()
     cfg = read_json(path) if path.is_file() else {}
     if not isinstance(cfg, dict):
         raise ValueError("Конфигурация должна быть JSON-объектом")
+    if cfg.setdefault("data_mode", "production") not in ("production", "test"):
+        raise ValueError("data_mode должен быть production или test")
     cli = cfg.setdefault("cli", {})
+    cli_base = (
+        path.parent if cli.get("command") and not os.getenv("INVESTIGATE_CLI") else Path.cwd()
+    )
     cli["command"] = (
         os.environ.get("INVESTIGATE_CLI")
         or cli.get("command")
         or os.environ.get("KB_GIGACODE_COMMAND", "gigacode")
     )
+    cli["command"] = _executable(cli["command"], cli_base)
     cli.setdefault("args", BASE_ARGS.copy())
     if not strings(cli["args"]):
         raise ValueError("cli.args должен быть массивом аргументов")
@@ -107,63 +175,110 @@ def config(path=None, repo=None):
     if repo:
         sources["workspace"] = {"kind": "git", "url": str(Path(repo).expanduser().resolve())}
     # Load connections from the launching harness once. Discovered checkouts are never profiles.
-    settings = cfg.get("mcp_settings") or os.environ.get("INVESTIGATE_MCP_SETTINGS")
-    harness = Path.cwd()
-    giga_home = Path(os.environ.get("GIGACODE_HOME", Path.home() / ".gigacode"))
-    qwen_home = Path(os.environ.get("QWEN_HOME", Path.home() / ".qwen"))
-    candidates = (
-        [path.parent / Path(settings).expanduser()]
-        if settings
-        else [
-            qwen_home / "settings.json",
-            giga_home / "settings.json",
+    launch = Path.cwd()
+    root = os.getenv("INVESTIGATE_HARNESS") or cfg.get("harness")
+    base = launch if os.getenv("INVESTIGATE_HARNESS") else path.parent
+    harness = (base / Path(root).expanduser()).resolve() if root else launch
+    if not harness.is_dir():
+        raise ValueError(f"Каталог harness отсутствует: {harness}")
+    settings = cfg.get("mcp_settings") or os.getenv("INVESTIGATE_MCP_SETTINGS")
+    if settings:
+        base = path.parent if cfg.get("mcp_settings") else launch
+        file = (base / Path(settings).expanduser()).resolve()
+        if not file.is_file():
+            raise ValueError(f"Файл mcp_settings отсутствует: {file}")
+        if not root:
+            harness = profile_root(file)
+        candidates = [file]
+    else:
+
+        def user_home(variable, default):
+            return Path(os.getenv(variable) or Path.home() / default).expanduser()
+
+        candidates = [
+            user_home("QWEN_HOME", ".qwen") / "settings.json",
+            user_home("GIGACODE_HOME", ".gigacode") / "settings.json",
             harness / ".mcp.json",
             harness / ".qwen/settings.json",
             harness / ".gigacode/settings.json",
         ]
-    )
+    cfg["harness"] = str(harness)
     connections = {}
     scopes = []
+    profiles = []
     for entry in candidates:
         file = entry.resolve()
         if not file.is_file():
-            if settings:
-                raise ValueError(f"Файл mcp_settings отсутствует: {file}")
             continue
-        doc = read_json(file)
-        scopes.append(doc.get("mcp", {}))
-        for name, server in doc.get("mcpServers", {}).items():
-            if isinstance(server, dict):
-                connections[name] = (file, server)
+        if not settings and entry in candidates[2:] and not file.is_relative_to(harness):
+            raise ValueError("Профиль MCP за пределами harness задайте явно в mcp_settings")
+        servers, limits = mcp_profile(file)
+        profiles.append(str(file))
+        scopes.extend(limits)
+        for name, server in servers.items():
+            connections[name] = (file, server)
     for name, (file, server) in connections.items():
         alias = name if ID.fullmatch(name) else "mcp-" + digest(name)[:12]
         if alias in sources:
             continue
-        if any(
-            (
-                scope.get("allowed") is not None
-                and not any(fnmatch.fnmatchcase(name, pat) for pat in scope["allowed"])
-            )
-            or any(fnmatch.fnmatchcase(name, pat) for pat in scope.get("excluded", []))
-            for scope in scopes
-        ):
+        if not mcp_allowed(name, scopes):
             cfg.setdefault("unmapped", {})[alias] = "отключён правилами mcp.allowed/excluded"
             continue
-        if server.get("disabled"):
-            cfg.setdefault("unmapped", {})[alias] = "выключен в профиле MCP"
+        if not mcp_enabled(server):
+            cfg.setdefault("unmapped", {})[alias] = "выключен или некорректен в профиле MCP"
             continue
         sources[alias] = {
             "kind": "mcp",
             "settings": str(file),
             "server": name,
             "harness": str(harness),
+            "mcp_profiles": profiles,
         }
+    from .provenance import validate_source
+
+    policies = cfg.get("mcp_policies", {})
+    if not isinstance(policies, dict):
+        raise ValueError("mcp_policies должен быть словарём")
+    for alias, policy in policies.items():
+        if not isinstance(policy, dict) or set(policy) - {
+            "tool_origins",
+            "origin",
+            "service",
+            "history_fields",
+            "tool_outputs",
+            "auto_reads",
+            "history_tools",
+        }:
+            raise ValueError("Неверные поля в mcp_policies")
+        if (
+            alias in sources
+            and isinstance(sources[alias], dict)
+            and sources[alias].get("kind") == "mcp"
+        ):
+            sources[alias].update(policy)
     for name, s in sources.items():
         if not ID.fullmatch(name) or not isinstance(s, dict) or s.get("kind") not in KINDS:
             raise ValueError(f"Неверное имя или тип источника: {name}")
-        for key in ("path", "settings", "version_file"):
+        if "attachment" in s:
+            raise ValueError("Маркер attachment зарезервирован для файлов --evidence")
+        validate_source(name, s)
+        outputs = s.get("tool_outputs", {})
+        if (
+            not isinstance(outputs, dict)
+            or any(not strings(v) for v in outputs.values())
+            or not strings(s.get("history_tools", []))
+            or not isinstance(s.get("auto_reads", True), bool)
+        ):
+            raise ValueError(f"{name}: неверное описание инструментов чтения")
+        for key in ("path", "settings", "version_file", "harness"):
             if key in s:
                 s[key] = str((path.parent / Path(s[key]).expanduser()).resolve())
+        if s["kind"] == "mcp":
+            if "python" in s:
+                s["python"] = _executable(s["python"], path.parent)
+            if "settings" in s:
+                s.setdefault("harness", str(harness if root else profile_root(Path(s["settings"]))))
+                s.setdefault("mcp_profiles", profiles)
         if s["kind"] == "mcp" and s.get("tool") == "kb_search":
             s.setdefault("read_tool", "kb_get_document")
             s.setdefault("read_arguments", {"max_tokens": 1500})
@@ -201,15 +316,26 @@ def config(path=None, repo=None):
         if not isinstance(cfg.setdefault(k, True), bool):
             raise ValueError(f"{k}: требуется true или false")
     for k, default, maximum in (
-        ("rounds", 12, 40),
+        ("rounds", 18, 40),
         ("workers", 3, 32),
         ("timeout", 90, 3600),
-        ("case_seconds", 1200, 86400),
-        ("checks_per_question", 24, 100),
+        ("case_seconds", 2400, 86400),
+        ("checks_per_question", 48, 100),
     ):
         v = cfg.setdefault(k, default)
         if type(v) is not int or not 1 <= v <= maximum:
             raise ValueError(f"{k}: допустимый диапазон 1..{maximum}")
+    if cfg.setdefault("planner", "cost") not in ("cost", "mcts", "off"):
+        raise ValueError("planner должен быть cost, mcts или off")
+    for k, default, maximum in (
+        ("planner_nodes", 512, 4096),
+        ("mcts_iterations", 128, 2048),
+        ("join_budget", 8, 80),
+        ("joins_per_round", 3, 12),
+        ("replay_max_checks", 4, 24),
+    ):
+        if type(cfg.setdefault(k, default)) is not int or not 0 <= cfg[k] <= maximum:
+            raise ValueError(f"{k}: допустимый диапазон 0..{maximum}")
     attempts = cfg.setdefault("experiment_passes", 2)
     if type(attempts) is not int or not 0 <= attempts <= 4:
         raise ValueError("experiment_passes должен быть от 0 до 4")

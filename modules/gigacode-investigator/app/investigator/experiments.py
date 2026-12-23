@@ -53,6 +53,8 @@ def comparisons(case, qid, active=None):
         if row["q"] != qid or not row["result"] or row["id"] in typed:
             continue
         intent = json.loads(row["intent"])
+        if intent.get("artifact", "").startswith("replay:"):
+            continue
         predictions = intent.get("predictions", [])
         if len(predictions) != 2:
             continue

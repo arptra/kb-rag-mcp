@@ -13,7 +13,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import design, experiments, prompts
+from . import boundary, design, diagnosis, experiments, initiative, prompts
 from .common import VERSION, digest, dump, read_json, write
 from .progress import brief, describe
 from .roles import INSTRUCTIONS, PREVIOUS_INSTRUCTIONS
@@ -25,7 +25,10 @@ ROUTING_REV = digest([VERSION, prompts.COMMON, INSTRUCTIONS])[:16]
 EXPERIMENT_REV = digest([VERSION, prompts.COMMON, INSTRUCTIONS, experiments.INSTRUCTION])[:16]
 ACTIVE_REV = digest([EXPERIMENT_REV, design.V1_INSTRUCTION, design.V1_GUIDANCE])[:16]
 SEARCH_REV = digest([EXPERIMENT_REV, design.INSTRUCTION, design.GUIDANCE])[:16]
-PROMPT_REV = digest([SEARCH_REV, design.ATTACH])[:16]
+ATTACH_REV = digest([SEARCH_REV, design.ATTACH])[:16]
+DIAGNOSIS_REV = digest([ATTACH_REV, diagnosis.GUIDANCE, diagnosis.EXTENSION])[:16]
+ADAPTIVE_REV = digest([DIAGNOSIS_REV, initiative.GUIDANCE])[:16]
+PROMPT_REV = digest([ADAPTIVE_REV, boundary.GUIDANCE])[:16]
 MODULE = str(Path(__file__).parent.parent)
 WORKER = "import sys;sys.path.insert(0,sys.argv[1]);from investigator.worker import main;main()"
 
