@@ -8,6 +8,7 @@ from . import stand
 from .code_search import terms
 
 _STEPS = {
+    "databases": ("listdatabases", "getdatabases", "showdatabases"),
     "schemas": ("listschemas", "getschemas", "showschemas"),
     "tables": (
         "listtables",
@@ -38,6 +39,7 @@ _STEPS = {
         "getconstraints",
     ),
 }
+_DATABASE = {"database", "databasename", "catalog", "catalogname"}
 _SCHEMA = {"schema", "schemaname", "tableschema"}
 _TABLE = {"table", "tablename"}
 _GROUPS = (
@@ -93,13 +95,18 @@ def _identifier(value, q):
     }
 
 
-def _names(out, step, q):
+def _names(out, step, q, database=""):
     """Only take identifiers from the metadata collection matching the requested action."""
     try:
         payload = json.loads(out)
     except (ValueError, TypeError, RecursionError):
         return []
+
+    def matches_database(item):
+        return not database or all(v == database for k, v in item.items() if _key(k) in _DATABASE)
+
     fields = {
+        "databases": _DATABASE,
         "schemas": _SCHEMA,
         "tables": _TABLE,
         "columns": {"column", "columnname"},
@@ -113,9 +120,12 @@ def _names(out, step, q):
         },
     }[step]
     if isinstance(payload, dict):
-        keys = {"links": {"foreignkeys", "relationships", "relations", "constraints", "links"}}.get(
-            step, {step}
-        )
+        if not matches_database(payload):
+            return []
+        keys = {
+            "databases": {"databases", "catalogs"},
+            "links": {"foreignkeys", "relationships", "relations", "constraints", "links"},
+        }.get(step, {step})
         sections = [v for k, v in payload.items() if _key(k) in keys]
         if len(sections) != 1:
             return []
@@ -126,6 +136,8 @@ def _names(out, step, q):
     for item in payload:
         schema = ""
         if isinstance(item, dict):
+            if not matches_database(item):
+                continue
             keys = {_key(k): v for k, v in item.items()}
             values = [keys[k] for k in sorted(fields) if k in keys]
             if step == "links" and not values and "constraintname" in keys:
@@ -194,14 +206,16 @@ def _options(co):
     return result
 
 
-def _job(co, q, name, step, tools, schema, table):
+def _job(co, q, name, step, tools, schema, table, database=""):
     for _, tool, spec in sorted(tools):
         shape = spec["schema"]
         props = shape.get("properties", {})
         args = {}
         for key, field in props.items():
             kind = _key(key)
-            if kind in _SCHEMA:
+            if kind in _DATABASE:
+                value = database
+            elif kind in _SCHEMA:
                 value = schema or _pick(_declared(field, q), q, schema=True)
             elif kind in _TABLE:
                 value = table
@@ -218,10 +232,15 @@ def _job(co, q, name, step, tools, schema, table):
                 break
             args[key] = value
         else:
+            # Never let an unqualified read fall back to a different default database.
+            if database and not any(_key(k) in _DATABASE for k in args):
+                continue
             if step in ("columns", "links") and not any(_key(k) in _TABLE for k in args):
                 continue
             job = dict(action="call", tool=tool, arguments=args)
-            if stand.permitted(co.sources[name], job, spec):
+            if stand.permitted(co.sources[name], job, spec) and (
+                not hasattr(co, "permitted") or co.permitted(name, job)
+            ):
                 return job
 
 
@@ -241,10 +260,11 @@ async def collect(co, q):
     spent = len(owned) + sum(r["id"] not in known for r in reads)
     room = min(4, budget - max(2, min(4, budget // 2)) - spent)
     progress = False
+    database = ""
 
     async def read(step, schema="", table=""):
         nonlocal room, progress
-        job = _job(co, q, name, step, stages.get(step, []), schema, table)
+        job = _job(co, q, name, step, stages.get(step, []), schema, table, database)
         if not job:
             return []
         criteria = dict(source=name, tool=job["tool"], arguments=job["arguments"])
@@ -274,14 +294,48 @@ async def collect(co, q):
             receipt["intent"].get("source") != name or receipt["intent"].get("action") != job
         ):
             return []
-        names = _names(receipt.get("out"), step, q) if not receipt["code"] else []
+        names = _names(receipt.get("out"), step, q, database) if not receipt["code"] else []
         reads.append(dict(criteria, id=receipt["id"], code=receipt["code"], names=names))
         co.c.save(q)
         return names
 
     schema = ""
     tables = stages.get("tables", [])
-    proposal = _job(co, q, name, "tables", tables, schema, "")
+
+    def requires(step, fields):
+        choices = stages.get(step, [])
+        return bool(choices) and all(
+            any(_key(k) in fields for k in spec["schema"].get("required", []))
+            for _, _, spec in choices
+        )
+
+    # Prefer the existing direct path if database selection is optional.
+    downstream = "columns" if "columns" in stages else "links"
+    needs_database = (
+        requires("tables", _DATABASE)
+        or requires(downstream, _DATABASE)
+        or (
+            requires("schemas", _DATABASE)
+            and (requires("tables", _SCHEMA) or requires(downstream, _SCHEMA) or not tables)
+        )
+    )
+    if needs_database:
+        if "databases" in stages:
+            candidates = await read("databases")
+        else:
+            candidates = [
+                v
+                for step in ("schemas", "tables", downstream)
+                for _, _, spec in stages.get(step, [])
+                for k, field in spec["schema"].get("properties", {}).items()
+                if _key(k) in _DATABASE
+                for v in _declared(field, q)
+            ]
+        database = _pick(candidates, q, schema=True)
+        if not database:
+            return progress
+
+    proposal = _job(co, q, name, "tables", tables, schema, "", database)
     if proposal:
         schema = next((v for k, v in proposal["arguments"].items() if _key(k) in _SCHEMA), "")
     elif tables:

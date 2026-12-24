@@ -4,7 +4,7 @@ import json
 import re
 from collections import defaultdict
 
-from . import experiments, itinerary
+from . import experiments, itinerary, kb_route
 from .common import digest, dump
 from .discovery import READ_VERBS, WRITE_VERBS, words
 
@@ -241,7 +241,9 @@ def candidates(co, q, *, fallback):
                         )
         if source["kind"] != "mcp":
             continue
-        if source.get("read_tool"):
+        tools = entry.get("tools", {})
+        choices.extend((-1, job) for job in kb_route.candidates(co, q, name, tools, specific))
+        if source.get("read_tool") and source.get("read_tool") not in tools:
             doc = document_id(specific, name, text)
             if doc and not any(
                 e["source"] == name and e["action"].get("path") == doc for e in evidence
@@ -259,6 +261,10 @@ def candidates(co, q, *, fallback):
                 )
             continue
         for tool, info in sorted(entry.get("tools", {}).items()):
+            if tool in {"kb_get_document", "kb_get_chunk"}:
+                # Both document_id and page_id are optional in the published schema.
+                # Use the exact reference and index from the successful search instead.
+                continue
             tokens = words(tool)
             if tokens & WRITE_VERBS or not tokens & READ_VERBS or info.get("database"):
                 continue

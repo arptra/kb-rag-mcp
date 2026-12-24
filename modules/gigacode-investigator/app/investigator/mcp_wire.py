@@ -129,6 +129,17 @@ def exchange(cfg, env, cwd, timeout, operation):
             nonlocal counter
             counter += 1
             r = send({"jsonrpc": "2.0", "id": counter, "method": method, "params": params}, True)
+            error = r.get("error")
+            if (
+                method == "tools/call"
+                and r.get("id") == counter
+                and isinstance(error, dict)
+                and error.get("code") == -32602
+            ):
+                from .mcp_recovery import validation
+
+                if message := validation(params.get("name"), error.get("message")):
+                    raise ValueError("Ошибка инструмента MCP: " + message)
             if r.get("id") != counter or "error" in r or "result" not in r:
                 raise ValueError("Ошибка MCP при " + method)
             return r["result"]

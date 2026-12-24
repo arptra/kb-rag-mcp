@@ -12,7 +12,7 @@ import sqlite3
 import time
 from contextlib import closing
 
-from . import code_walk, repo_review, routing
+from . import code_walk, repo_plsql, repo_review, routing
 from .code_search import terms
 from .common import dump
 
@@ -119,8 +119,23 @@ def _phase(c, task, phase):
 def _seeds(c, until, task, focus, entries, paths, topics):
     names = set()
     for key in entries:
-        if not routing.code_path(key.partition(":")[0]):
+        if routing.code_path(key.partition(":")[0]):
+            continue
+        pl_key = repo_plsql.key(key)
+        if (
+            "." in pl_key
+            and c.execute("SELECT 1 FROM pl_symbols WHERE target=? LIMIT 1", (pl_key,)).fetchone()
+        ):
+            # A qualified PL call must not seed unrelated packages with a namesake.
+            names.add(pl_key)
+        else:
             names.update(key.split(".")[-2:])
+            with c:
+                c.execute(
+                    """INSERT OR IGNORE INTO frontier(task,name,depth,via)
+                    SELECT ?,target,0,0 FROM pl_symbols WHERE short=?""",
+                    (task, pl_key),
+                )
     with c:
         c.executemany(
             "INSERT OR IGNORE INTO frontier(task,name,depth,via) VALUES(?,?,0,0)",
@@ -187,10 +202,16 @@ def _walk(c, until, task, focus, depth):
     ).fetchall()
     for name, path in names:
         _check(until)
+        start = after if name == partial else 0
         rows = c.execute(
-            """SELECT rowid,file_id,kind,line FROM symbols
-           WHERE name=? AND rowid>? ORDER BY rowid LIMIT ?""",
-            (name, after if name == partial else 0, budget),
+            """SELECT s.rowid,s.file_id,s.kind,s.line FROM symbols s
+               WHERE s.name=? AND s.rowid>? AND NOT EXISTS(
+                   SELECT 1 FROM pl_symbols p WHERE p.symbol_id=s.rowid AND p.target=?)
+               UNION ALL
+               SELECT p.symbol_id,s.file_id,s.kind,s.line FROM pl_symbols p
+               CROSS JOIN symbols s ON s.rowid=p.symbol_id
+               WHERE p.target=? AND p.symbol_id>? ORDER BY 1 LIMIT ?""",
+            (name, start, name, name, start, budget),
         ).fetchall()
         via = " ← " + path if path else ""
         c.executemany(
@@ -224,8 +245,9 @@ def _enqueue(c, task, depth):
         last = rows[-1][0]
         c.execute(
             """INSERT OR IGNORE INTO frontier(task,name,depth,via)
-             SELECT ?,s.name,?,x.file_id FROM candidates x
+             SELECT ?,coalesce(p.target,s.name),?,x.file_id FROM candidates x
              CROSS JOIN symbols s ON s.file_id=x.file_id
+             LEFT JOIN pl_symbols p ON p.symbol_id=s.rowid
              WHERE x.task=? AND x.depth=? AND x.file_id>? AND x.file_id<=?
              AND length(s.name)>1 AND s.name NOT IN (SELECT name FROM ignored)
              ORDER BY x.file_id""",
@@ -259,7 +281,19 @@ def _fill(c, task, focus):
         _phase(c, task, "complete")
 
 
-def _expand(c, until, task, focus, entries, paths, topics, progress):
+def _expand(c, until, task, focus, entries, paths, topics, progress, plsql_only):
+    if plsql_only:
+        # The permanent Git inventory remains complete. Only these files may enter
+        # this question's worklist, static review and model windows.
+        c.executescript("""
+            CREATE TEMP VIEW files AS SELECT f.* FROM main.files f
+                JOIN main.pl_files p ON p.file_id=f.id;
+            CREATE TEMP VIEW symbols AS SELECT s.rowid AS rowid,s.* FROM main.symbols s
+                JOIN main.pl_symbols p ON p.symbol_id=s.rowid;
+        """)
+        with c:
+            _mark(c, task, "plsql_only", 1)
+
     c.create_function("earlier", 4, _earlier)
     c.execute("CREATE TEMP TABLE ignored(name TEXT PRIMARY KEY)")
     with c:
@@ -303,9 +337,9 @@ def _expand(c, until, task, focus, entries, paths, topics, progress):
             )
 
 
-def expand(db, task, focus, entries, paths, topics, until, progress=None):
+def expand(db, task, focus, entries, paths, topics, until, progress=None, *, plsql_only=False):
     """Breadth-first, with an auditable predecessor and checkpoints inside a layer."""
-    return _run(db, until, _expand, task, focus, entries, paths, topics, progress)
+    return _run(db, until, _expand, task, focus, entries, paths, topics, progress, plsql_only)
 
 
 def _guards(summary):

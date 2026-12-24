@@ -14,11 +14,12 @@ from contextlib import closing, contextmanager
 from pathlib import Path, PurePosixPath
 from time import monotonic, sleep
 
+from . import repo_plsql
 from .attachments import _PRIVATE, _SECRET
 from .routing import CODE
 from .sources import MAX_FILE, SKIP
 
-_VERSION = "2"
+_VERSION = "3"
 _OID = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 _EXT = CODE | {".xml", ".kts", ".properties", ".yml", ".yaml", ".json", ".gradle"}
 _PRIVATE_FIELD = re.compile(
@@ -43,6 +44,15 @@ CREATE TABLE IF NOT EXISTS symbols(
 CREATE INDEX IF NOT EXISTS symbols_name ON symbols(name);
 CREATE INDEX IF NOT EXISTS symbols_scope ON symbols(file_id, scope);
 CREATE INDEX IF NOT EXISTS symbols_callees ON symbols(scope) WHERE kind='call';
+CREATE TABLE IF NOT EXISTS pl_files(file_id INTEGER PRIMARY KEY, stem TEXT);
+CREATE INDEX IF NOT EXISTS pl_file_name ON pl_files(stem);
+CREATE TABLE IF NOT EXISTS pl_symbols(
+    symbol_id INTEGER PRIMARY KEY, short TEXT, target TEXT, caller TEXT, scope TEXT
+);
+CREATE INDEX IF NOT EXISTS pl_short ON pl_symbols(short);
+CREATE INDEX IF NOT EXISTS pl_target ON pl_symbols(target);
+CREATE INDEX IF NOT EXISTS pl_caller ON pl_symbols(caller);
+CREATE INDEX IF NOT EXISTS pl_scope ON pl_symbols(scope);
 """
 
 
@@ -181,13 +191,13 @@ _SOURCE = re.compile(
 _HARD_SECRET = re.compile(r"(?i)-----BEGIN|(?:basic|bearer)\s+[a-z0-9._+/=-]{12,}|(?:^|/)\.ssh/")
 
 
-def _text(data, *, source=True):
+def _text(data, *, source=True, legacy=False):
     if b"\0" in data:
         return None, "binary"
     if data.startswith(b"version https://git-lfs.github.com/spec/v1"):
         return None, "lfs_pointer"
     try:
-        text = data.decode("utf-8-sig")
+        text = repo_plsql.decode(data) if legacy else data.decode("utf-8-sig")
     except UnicodeDecodeError:
         return None, "encoding"
     text = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -221,7 +231,7 @@ def blobs(root: Path, oids: Iterable[str], until: float) -> Iterator[tuple[str, 
     with closing(_batch(_root(root), oids, until)) as stream:
         for oid, data, reason in stream:
             if not reason:
-                text, reason = _text(data)
+                text, reason = _text(data, legacy=True)
                 if not reason:
                     _check(until)
                     yield oid, text.encode("utf-8")
@@ -399,7 +409,9 @@ def _inventory(root, db, stats, until, progress):
 def _analyze(db, file_id, path, data, reason, until, extract):
     lines = 0
     if not reason:
-        text, reason = _text(data, source=PurePosixPath(path).suffix.lower() in CODE)
+        text, reason = _text(
+            data, source=PurePosixPath(path).suffix.lower() in CODE, legacy=repo_plsql.allowed(path)
+        )
     if not reason:
         lines = text.count("\n") + int(bool(text) and not text.endswith("\n"))
 
@@ -412,6 +424,25 @@ def _analyze(db, file_id, path, data, reason, until, extract):
         db.execute("SAVEPOINT one_file")
         try:
             db.executemany("INSERT INTO symbols VALUES (?,?,?,?,?,?)", symbols())
+            if repo_plsql.allowed(path):
+                stem = PurePosixPath(path).stem.upper()
+                db.execute("INSERT INTO pl_files VALUES(?,?)", (file_id, stem))
+
+                def aliases():
+                    records = db.execute(
+                        "SELECT rowid,name,kind,owner,scope FROM symbols WHERE file_id=?",
+                        (file_id,),
+                    )
+                    for i, (rowid, name, kind, owner, scope) in enumerate(records):
+                        if i % 64 == 0:
+                            _check(until)
+                        yield (
+                            rowid,
+                            *repo_plsql.identifiers(name, kind, owner, scope),
+                            scope.upper(),
+                        )
+
+                db.executemany("INSERT INTO pl_symbols VALUES (?,?,?,?,?)", aliases())
             _check(until)
         except Exception as exc:
             db.execute("ROLLBACK TO one_file")

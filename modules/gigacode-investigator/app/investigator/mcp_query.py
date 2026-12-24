@@ -10,6 +10,7 @@ import urllib.error
 from contextlib import AsyncExitStack
 from pathlib import Path
 
+from . import mcp_recovery
 from .common import mcp_allowed, mcp_enabled, mcp_profile, profile_root, strings
 from .database import SQL_FIELDS, SQL_TOOLS, check_query, database_tool
 from .discovery import (
@@ -23,6 +24,10 @@ from .discovery import (
 )
 from .mcp_wire import exchange
 from .stand import CODEGRAPH
+
+
+class _RecoveryDenied(ValueError):
+    """A failed live permission check, safe to display without any server details."""
 
 
 async def sdk_exchange(cfg, env, cwd, operation):
@@ -340,7 +345,7 @@ def run(job):
                 else {},
                 "database": db,
             }
-            if name in CODEGRAPH:
+            if name in CODEGRAPH or name in mcp_recovery.TOOLS:
                 available[name]["annotations"] = {
                     key: value
                     for key, value in (annotations or {}).items()
@@ -357,6 +362,16 @@ def run(job):
         required = available[name]["schema"].get("required", [])
         if not isinstance(args, dict) or any(k not in args for k in required):
             raise ValueError("Аргументы расходятся со схемой " + name)
+        if source.get("_recovery_read") and not mcp_recovery.approved(
+            source, name, available[name]
+        ):
+            raise _RecoveryDenied("В актуальном каталоге нет подтверждения безопасного чтения MCP")
+        if name in mcp_recovery.NORMALIZE:
+            # Direct reads from legacy profiles may bypass Coordinator.normalize.
+            normalized = mcp_recovery.prepare("", action, {"": {"tools": available}})["arguments"]
+            if source.get("_recovery_read") and normalized != args:
+                raise _RecoveryDenied("При повторном чтении изменилась схема MCP")
+            args = normalized
         if source.get("_production") or name in CODEGRAPH:
             from .stand import permitted
 
@@ -370,7 +385,28 @@ def run(job):
         state.update(sent=True, safe=safe, schema=available[name]["schema"])
         return {"name": name, "arguments": args}
 
-    result = _request(job, cfg, env, cwd, operation, state)
+    try:
+        result = _request(job, cfg, env, cwd, operation, state)
+    except Exception as exc:
+        # The SDK wraps failures in nested AnyIO task groups. Only unwrap a
+        # unique cause, never reinterpret concurrent auth and protocol failures.
+        cause = exc
+        while len(getattr(cause, "exceptions", ())) == 1:
+            cause = cause.exceptions[0]
+        if isinstance(cause, _RecoveryDenied):
+            raise cause from None
+        error = getattr(cause, "error", None)
+        if (
+            state["sent"]
+            and getattr(error, "code", None) == -32602
+            and (
+                message := mcp_recovery.validation(
+                    action.get("tool"), getattr(error, "message", None)
+                )
+            )
+        ):
+            raise ValueError("Ошибка инструмента MCP: " + message) from None
+        raise
     if result is None:
         if action["action"] == "describe":
             return {
@@ -378,6 +414,19 @@ def run(job):
                 "repositories": {},
             }
         return {"tools": available}
+    if action.get("tool") in mcp_recovery.TOOLS:
+        # Some proxies return a successful transport frame for a rejected call.
+        # Never treat a validation message as business evidence.
+        payload = result.get("structuredContent")
+        blocks = result.get("content", [])
+        if payload is not None:
+            text = json.dumps(payload, ensure_ascii=False)
+        elif len(blocks) == 1 and blocks[0].get("type") == "text":
+            text = blocks[0].get("text", "")
+        else:
+            text = ""
+        if message := mcp_recovery.validation(action["tool"], text):
+            raise ValueError("Ошибка инструмента MCP: " + message)
     if result.get("isError"):
         details = " ".join(
             str(b.get("text", ""))[:300]
@@ -407,7 +456,9 @@ def run(job):
         candidates.update(repositories(obj, source["server"], action["tool"]))
     text = "\n".join(blocks) or json.dumps(structured, ensure_ascii=False)
     # A service dossier can exceed the text limit. Extract typed edges before truncation.
+    from .kb_route import references
     from .routing import graph_hits
+    from .scm_read import hits
 
     # Rank locally before a large service dossier is clipped. Do not send the
     # extra complaint context as part of the server request.
@@ -416,8 +467,12 @@ def run(job):
         "text": text[:36000],
         "repositories": candidates,
         "scm_index": scm_index(objects, source["server"], action["tool"]),
+        "scm_files": hits(objects, action["tool"]),
+        "kb_refs": references(action["tool"], objects),
         "graph_hits": graph_hits(objects, action["tool"], query=query, server=source["server"]),
-        "code_ref": pinned_file(source["server"], action["tool"], action["arguments"], objects),
+        "code_ref": pinned_file(
+            source["server"], action["tool"], action["arguments"], objects, text
+        ),
     }
 
 

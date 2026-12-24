@@ -287,7 +287,7 @@ def config(path=None, repo=None):
                 s.setdefault("mcp_profiles", profiles)
         if s["kind"] == "mcp" and s.get("tool") == "kb_search":
             s.setdefault("read_tool", "kb_get_document")
-            s.setdefault("read_arguments", {"max_tokens": 1500})
+            s.setdefault("read_arguments", {})
         if s["kind"] == "git":
             if "contour" in s and (
                 not isinstance(s["contour"], str)

@@ -13,6 +13,7 @@ import urllib.request
 from pathlib import Path
 from time import monotonic
 
+from . import repo_plsql
 from .access import git_env
 from .code_search import CodeSearch
 from .common import LIMIT, clean, dump, proc
@@ -53,7 +54,7 @@ EXT = {
     ".feature",
     ".scala",
     ".cs",
-}
+} | repo_plsql.EXT
 KB = {"files", "mcp", "kb_http", "graph_http"}
 MAX_FILE = 2_000_000
 
@@ -162,6 +163,8 @@ def mcp_request(source, action, timeout):
         ),
         repositories=data["repositories"],
         scm_index=data.get("scm_index", {}),
+        scm_files=data.get("scm_files", []),
+        kb_refs=data.get("kb_refs", {}),
         graph_hits=data.get("graph_hits", []),
         code_ref=data.get("code_ref"),
     )
@@ -394,7 +397,18 @@ def file_action(root, job, sha, timeout):
         if ranking and not ranking.accepts(rel):
             continue
         data = path.read_bytes()
-        rows = data.decode("utf-8", errors="replace").splitlines()
+        if path.suffix.lower() in repo_plsql.EXT:
+            try:
+                contents = repo_plsql.decode(data)
+            except UnicodeDecodeError:
+                if action == "read":
+                    raise ValueError("Неизвестная кодировка исходника PL/SQL") from None
+                continue
+            if ranking or (sha and action == "read"):
+                contents = repo_plsql.mask(contents, identifiers=True)
+        else:
+            contents = data.decode("utf-8", errors="replace")
+        rows = contents.splitlines()
         versions.update(rel.encode() + hashlib.sha256(data).digest())
         if ranking:
             ranking.add(rel, rows)

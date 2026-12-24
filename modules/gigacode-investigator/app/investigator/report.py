@@ -62,6 +62,10 @@ def render(c):
     lines += ["## Источники", ""]
     for warning in c.get("input_warnings", []):
         lines.append("- " + warning)
+    if c.get("workbook_summaries"):
+        from .workbook import report as workbook_report
+
+        lines.extend(workbook_report(c.get("workbook_summaries")))
     if c.get("cli_unavailable"):
         lines += ["Модель CLI не запущена. Выполнены автономные проверки источников.", ""]
         if str(c.get("cli_unavailable")).startswith("GigaCode "):
@@ -107,6 +111,40 @@ def render(c):
         )
         if q.get("flow"):
             lines.extend([initiative.progress(q["flow"]), ""])
+        if q.get("amount_observations"):
+            lines.extend(["Сверка сумм в локальных выгрузках", ""])
+            lines.extend("- " + line for line in q["amount_observations"])
+            lines.append("")
+        if q.get("test_gap") and not q.get("flow", {}).get("tests"):
+            lines.extend([q["test_gap"], ""])
+        if q.get("plsql_only"):
+            lines.append("Область проверки кода · PL+ и PL/SQL.")
+        for ref, entry in q.get("requirement_reads", {}).items():
+            text = "выдержка, источник усечён" if entry["truncated"] else "ответ источника"
+            names = ", ".join(entry.get("symbols", []))
+            lines.append(
+                f"- {entry['tool']} · {text} · [{ref}](evidence/{ref}.json)"
+                + (f" · ориентиры для поиска в коде · {names}" if names else "")
+            )
+        if q.get("pl_declarations"):
+            lines.extend(
+                [
+                    "",
+                    "Имена из задания и документов. Объявление в исходниках само по себе не подтверждает вызов для этой операции.",
+                    "",
+                ]
+            )
+            for key, ids in q["pl_declarations"].items():
+                refs = ", ".join(f"[{ref}](evidence/{ref}.json)" for ref in ids)
+                lines.append(
+                    f"- {key} · "
+                    + (
+                        "объявление найдено · " + refs
+                        if ids
+                        else "объявление не подтверждено в прочитанных строках"
+                    )
+                )
+            lines.append("")
         if q.get("experience"):
             lines.append("Опыт похожих дел использован при выборе проверок.")
             for item in q["experience"]:

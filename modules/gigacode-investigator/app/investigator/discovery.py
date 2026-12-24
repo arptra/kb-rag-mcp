@@ -283,7 +283,7 @@ def repositories(payload, server, tool):
     return found
 
 
-def pinned_file(server, tool, args, objects):
+def pinned_file(server, tool, args, objects, text=""):
     """Bitbucket file reads can establish source at a commit even with MCP-only access."""
     if not (
         words(server + "_" + tool) & {"bitbucket", "git", "repository", "repositories", "scm"}
@@ -296,32 +296,65 @@ def pinned_file(server, tool, args, objects):
             (mapping[n] for n in names if isinstance(mapping.get(n), str) and mapping[n]), ""
         )
 
+    from . import routing
+
+    if words(tool) & {"find", "search", "list", "metadata", "stat"}:
+        return None
     names = ("revision", "ref", "sha", "commit", "commit_id", "commitId", "at")
-    for item in [*objects, {}]:
+    paths = ("path", "file_path", "filePath", "file", "filename")
+    repos = (
+        "repository",
+        "repo",
+        "repositorySlug",
+        "repository_slug",
+        "repo_slug",
+        "repoSlug",
+        "slug",
+        "full_name",
+    )
+    repo, path, sha = fields(args, repos), fields(args, paths), fields(args, names)
+    if not repo or not routing.code_path(path):
+        return None
+    revisions = {sha} if routing._REVISION.fullmatch(sha) else set()
+    # A path and revision in a request, metadata response or search hit do not prove a read.
+    content = False
+    for item in objects:
         if not isinstance(item, dict):
             continue
-        sha = fields(item, names) or fields(args, names)
-        if isinstance(item.get("commit"), dict):
-            sha = item["commit"].get("hash") or item["commit"].get("id") or sha
-        path = fields(item, ("path", "file_path", "filePath")) or fields(
-            args, ("path", "file_path", "filePath")
+        if item.get("error") or item.get("isError"):
+            return None
+        response_path = fields(item, paths)
+        if isinstance(item.get("path"), dict):
+            response_path = fields(item["path"], ("toString",))
+        if response_path and response_path != path:
+            return None
+        response_repo = fields(item, repos)
+        if isinstance(item.get("repository"), dict):
+            response_repo = repository_name(item["repository"])
+        if response_repo:
+            project = fields(args, ("projectKey", "project_key", "project"))
+            expected = project + "/" + repo if project and "/" not in repo else repo
+            if response_repo.casefold() != expected.casefold() and (
+                "/" in response_repo
+                or response_repo.casefold() != repo.rsplit("/", 1)[-1].casefold()
+            ):
+                return None
+        for name in names:
+            value = item.get(name)
+            if isinstance(value, dict):
+                value = fields(value, ("id", "hash"))
+            if isinstance(value, str) and routing._REVISION.fullmatch(value):
+                revisions.add(value)
+        content |= bool(fields(item, ("content", "code", "text", "source")).strip())
+        if isinstance(item.get("lines"), list):
+            content |= any(
+                isinstance(line, dict) and fields(line, ("text",)).strip() for line in item["lines"]
+            )
+    if not objects and text.strip():
+        # Plain source from a raw-file endpoint. Reject bare status messages.
+        content = bool(
+            re.search(r"[{};]|(?m:^\s*(?:def|class|package|import|procedure|function)\s)", text)
         )
-        repo = fields(
-            args,
-            (
-                "repository",
-                "repo",
-                "repositorySlug",
-                "repository_slug",
-                "repo_slug",
-                "slug",
-                "full_name",
-            ),
-        )
-        if (
-            path
-            and repo
-            and isinstance(sha, str)
-            and re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha)
-        ):
-            return {"path": path, "repository": repo, "revision": sha}
+    if content and len(revisions) == 1:
+        return {"path": path, "repository": repo, "revision": revisions.pop()}
+    return None

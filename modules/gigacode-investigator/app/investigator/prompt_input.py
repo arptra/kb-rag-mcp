@@ -138,6 +138,78 @@ def _within_workspace(kind, target):
     return path
 
 
+_XLSX = re.compile(
+    r"""(?ix)(?:^|(?<=[\s(\[,:!?^&]))@?(?P<file>"""
+    r"""["«“'][\w .()/\-]{1,600}\.xlsx["»”']|"""
+    r"""(?:\./)?[\w-][\w./-]{0,599}\.xlsx)(?=$|\.(?:\s|$)|[\s),!?\]&])"""
+)
+_SKIP_XLSX = re.compile(
+    r"(?i)\b(?:не\s+(?:(?:нужно|надо)\s+)?(?:чита|смотр|откры|обрабат|подключ|использ|бери|загру|брать|сверя)\w*|"
+    r"пример\w*|шаблон\w*|демо|образец|example|sample|mock)\b"
+)
+
+
+def workbook_mentions(text, *, ticket=None, known=(), warnings):
+    """Resolve only explicitly named local exports. No recursive search or forwarded paths."""
+    if ".xlsx" not in text.lower():
+        return text, []
+    from . import attachments
+
+    root = Path.cwd()
+    parent = Path(ticket).absolute().parent if ticket else root
+    bases = list(dict.fromkeys([parent, parent / "attachments", root, root / "attachments"]))
+    found = []
+    seen = {Path(p).expanduser().absolute() for p in known}
+
+    def prose(m):
+        token = m[0]
+        if m["end"] is not None or _XLSX.fullmatch(token):
+            return token
+        # Match offsets in the original submission, including across quoted lines.
+        return re.sub(r"[^\n]", " ", token)
+
+    masked = _CLAUSES.sub(prose, text)
+    offset = 0
+    old = 0
+    kept = []
+    attempted = set()
+    for line in masked.splitlines(keepends=True):
+        if not _CODE.search(line) and not _SKIP_XLSX.search(line) and "://" not in line:
+            for m in _XLSX.finditer(line):
+                name = m["file"].strip('"«»“”' + "'")
+                if m[0][0] in "\"«“'" and not line[: m.start()].strip():
+                    continue
+                kept.extend((text[old : offset + m.start()], "[таблица Excel]"))
+                old = offset + m.end()
+                if name in attempted:
+                    continue
+                if len(attempted) >= attachments.MAX_COUNT:
+                    if len(attempted) == attachments.MAX_COUNT:
+                        warnings.append("Превышен предел числа упомянутых таблиц Excel.")
+                        attempted.add(name)
+                    continue
+                attempted.add(name)
+                choices = set()
+                if parent.is_relative_to(root):
+                    for base in bases if len(Path(name).parts) == 1 else (parent,):
+                        try:
+                            relative = (base / name).relative_to(root)
+                            path = _within_workspace("evidence", str(relative))
+                            choices.add(path)
+                        except (OSError, ValueError, RuntimeError):
+                            continue
+                if len(choices) != 1:
+                    warnings.append(
+                        "Не удалось однозначно подключить таблицу Excel из рабочей папки. Проверьте имя и доступность вложения."
+                    )
+                elif (path := choices.pop()) not in seen:
+                    found.append(path)
+                    seen.add(path)
+        offset += len(line)
+    kept.append(text[old:])
+    return "".join(kept), found
+
+
 def _free_files(text, options):
     from . import attachments
 
@@ -156,7 +228,10 @@ def _free_files(text, options):
             if line_end < 0:
                 line_end = len(text)
             protected = _CODE.search(text[line_start:line_end])
-        candidate = None if protected else _mention(text[start : token.start()])
+        clause = text[start : token.start()]
+        # Excel references may form lists or refer to a sibling of a later --ticket.
+        # Resolve them together after the ticket and operator hint have been separated.
+        candidate = None if protected or ".xlsx" in clause.lower() else _mention(clause)
         start = token.end()
         if not candidate:
             keep.append(chunk)

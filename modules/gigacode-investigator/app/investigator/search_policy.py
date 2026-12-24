@@ -132,6 +132,10 @@ def context_window(evidence, q):
 
     def compact(row, trim=False):
         result = dict(row)
+        # Typed references drive the coordinator locally, without repeating the entire
+        # document and file queues in every model call.
+        result.pop("kb_refs", None)
+        result.pop("scm_files", None)
         if trim:
             out = row.get("out")
             result["out"] = out[:650] if isinstance(out, str) else ""

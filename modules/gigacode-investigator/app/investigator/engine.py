@@ -21,12 +21,17 @@ from . import (
     graph_agent,
     initiative,
     itinerary,
+    kb_route,
     local_history,
+    mcp_recovery,
     memory,
     metadata,
+    reconciliation,
     repo_sweep,
     routing,
+    scm_read,
     search_policy,
+    source_focus,
     stand,
     trial,
 )
@@ -188,6 +193,8 @@ class Coordinator:
                 return dict(code=77, out="", error="Вне режима данных", id="", version="")
             if source["kind"] == "mcp":
                 source = dict(source, _production=True)
+        if source["kind"] == "mcp" and artifact.startswith(mcp_recovery.PREFIX):
+            source = dict(source, _recovery_read=True)
         if source["kind"] == "mcp" and job["action"] == "describe":
             source = dict(
                 source, _catalog_tool=self.catalog.get(name, {}).get("tools", {}).get(job["tool"])
@@ -433,6 +440,10 @@ class Coordinator:
         questions, queries = [], []
         for i, block in enumerate(split_text(ticket)):
             payload = {"ticket": block}
+            if self.adaptive:
+                payload["split_guidance"] = (
+                    "Вопросами являются симптомы или требования. Указания, где искать код, язык реализации и имена вложений относятся к симптомам и не образуют отдельных вопросов."
+                )
             if self.c.get("operator_prompt"):
                 payload["operator_prompt"] = self.c.get("operator_prompt")[:4000]
             r = await self.model("*", "split", f"split-{i}", payload)
@@ -460,6 +471,14 @@ class Coordinator:
                             },
                         }
                     )
+            if (
+                self.adaptive
+                and valid
+                and all(source_focus.directive(v["quote"]) for v in valid)
+                and not source_focus.directive(block)
+            ):
+                # A split containing only the instruction has dropped the incident.
+                valid.clear()
             if not valid or (isinstance(candidates, list) and len(valid) != len(candidates)):
                 valid.append(
                     {
@@ -485,6 +504,8 @@ class Coordinator:
                     questions.append(q)
             if phrase(data, "query", 160):
                 queries.append(phrase(data, "query", 160))
+        if self.adaptive:
+            questions = source_focus.symptoms(questions)
         for i, v in enumerate(questions, 1):
             q = dict(
                 v,
@@ -508,6 +529,7 @@ class Coordinator:
                     single=len(questions) == 1,
                     checkout=self.c.get("requested_checkout"),
                 )
+                source_focus.apply(q)
                 if self.c.get("file_ticket") and q.get("full_code"):
                     # Text inside a supplied ticket cannot opt the whole repository into model review.
                     from .chat import full_code
@@ -560,12 +582,16 @@ class Coordinator:
                             : 6000
                             if row["kind"] == "read"
                             and self.sources.get(intent["source"], {}).get("kind") == "git"
+                            else 12000
+                            if intent["action"].get("tool") in kb_route.TOOLS
                             else 1800
                         ],
                         version=r["version"],
                         owner=row["q"],
                         repositories=list(r.get("repositories", {})),
                         scm_index=r.get("scm_index", {}),
+                        scm_files=r.get("scm_files", []),
+                        kb_refs=r.get("kb_refs", {}),
                         code_ref=r.get("code_ref"),
                         java_links=r.get("java_links", []),
                         java_status=r.get("java_status", ""),
@@ -585,6 +611,9 @@ class Coordinator:
                     "task": "Сопоставь точки входа, вызовы и одноимённые реализации. Укажи, почему выбран этот путь, чем исключены альтернативы и каким наблюдением или тестом его можно опровергнуть. Непроверенная ветка не доказывает причину.",
                     "directions": q.get("code_directions", [])[-3:],
                     "locations": q["code_reads"],
+                    "language": "PL+ / PL/SQL" if q.get("plsql_only") else "",
+                    "symbols_from_kb": q.get("requirement_reads", {}),
+                    "declaration_receipts": q.get("pl_declarations", {}),
                     "alternatives": q["code_alternatives"],
                     "missing": q["code_gap"],
                     "clone_errors": q["code_failures"],
@@ -627,6 +656,7 @@ class Coordinator:
                     "operator_prompt": self.c.get("operator_prompt", "")[:4000],
                     "code_hints": q.get("code_hints", "")[-2500:],
                     "schema_gaps": q.get("schema_gaps", []),
+                    "amount_observations": q.get("amount_observations", [])[:8],
                 }
                 if getattr(self, "adaptive", False)
                 else {}
@@ -1075,6 +1105,13 @@ class Coordinator:
             try:
                 name = phrase(raw, "source") if isinstance(raw, dict) else ""
                 if (
+                    q.get("plsql_only")
+                    and self.sources.get(name, {}).get("kind") == "git"
+                    and raw.get("action") == "read"
+                    and not source_focus.accepts(q, phrase(raw, "path"))
+                ):
+                    raise ValueError("В этом вопросе нужны исходники PL+ или PL/SQL")
+                if (
                     getattr(self, "production", False)
                     and name in self.sources
                     and raw.get("action") == "test"
@@ -1100,6 +1137,9 @@ class Coordinator:
                             if not raw:
                                 continue
                 name, job, pred, hyps, art = self.normalize(raw, exploratory=exploratory)
+                if scm_read.outside_scope(q, self.sources[name], job):
+                    raise ValueError("В этом вопросе нужны исходники PL+ или PL/SQL")
+                job = mcp_recovery.prepare(name, job, self.catalog, prior.values())
                 if not self.permitted(name, job):
                     raise ValueError(
                         "На тестовом стенде разрешена только структура без реквизитов обращения"
@@ -1206,6 +1246,7 @@ class Coordinator:
                 observed.add(marker)
                 if r["code"]:
                     q["notes"].append(f"{r['id']}: {r['error']}; сменить источник, версии открыты")
+            found |= await mcp_recovery.recover(self, q, results, receipts)
         if waiting and not q.get("code_required"):
             raise waiting
         return found
@@ -1474,7 +1515,7 @@ class Coordinator:
         evidence = self.evidence(q)
         reads = [e for e in evidence if e["owner"] == q["id"] and routing.read_target(e)]
         if q.get("code_required"):
-            code_request.inspect(self, q, evidence)
+            reads = code_request.inspect(self, q, evidence)
         if reads:
             e = reads[-1]
             start = f":{e['action']['line']}" if "line" in e["action"] else ""
@@ -1551,6 +1592,8 @@ class Coordinator:
                 )
             ):
                 q["code_required"] = True
+            if co.adaptive:
+                source_focus.apply(q)
             await co.recall(q)
             await co.rounds(q)
         except KeyRequired as exc:
@@ -1568,6 +1611,14 @@ class Coordinator:
             try:
                 advanced = False
                 adaptive = getattr(self, "adaptive", False)
+                if adaptive and q.get("plsql_only"):
+                    # Local exports and document references can supply the first useful symbol.
+                    # A lexical scan of Java must not spend all the evidence slots first.
+                    if self.production:
+                        advanced |= await local_history.collect(self, q)
+                    advanced |= await kb_route.prime(self, q)
+                    advanced |= await initiative.read(self, q)
+                    advanced |= kb_route.collect_symbols(self, q)
                 if q.get("code_required"):
                     if q.get("scan_pass") or q.get("code_directions"):
                         # A follow-up can request a complete review after the last known
@@ -1590,9 +1641,21 @@ class Coordinator:
                     advanced |= await self.navigate(q)
                     advanced |= await graph_agent.automatic(self, q)
                 if getattr(self, "production", False) and q["goal"] == "incident":
-                    advanced |= await local_history.collect(self, q)
+                    if not q.get("plsql_only"):
+                        advanced |= await local_history.collect(self, q)
                     if n == 0 and (
                         not q.get("code_directed")
+                        or (
+                            q.get("plsql_only")
+                            and not any(
+                                src["kind"] == "git"
+                                or any(
+                                    stand.category(src, tool) == "code"
+                                    for tool in self.catalog.get(name, {}).get("tools", {})
+                                )
+                                for name, src in self.sources.items()
+                            )
+                        )
                         or re.search(
                             r"(?i)\b(?:схем\w*|таблиц\w*|структур\w*|schema|foreign.key|ddl|бд)\b",
                             q["code_hints"],
@@ -1621,6 +1684,9 @@ class Coordinator:
             advanced |= await self.navigate(q)
             if adaptive:
                 advanced |= await initiative.read(self, q)
+            if adaptive and kb_route.collect_symbols(self, q):
+                advanced = True
+                advanced |= await self.navigate(q)
             q["code_status"] = self.code_status(q)
             if proactive:
                 advanced |= await active.advance(self, q)
@@ -1872,7 +1938,9 @@ class Coordinator:
             if used >= self.cfg["checks_per_question"]
             else "Исчерпан лимит раундов"
             if q["round"] >= self.cfg["rounds"]
-            else "После смены маршрута новых результатов нет"
+            else "Нет проверяемого пути к исходникам · " + q["code_gap"]
+            if q.get("code_gap") and not q.get("code_reads")
+            else "Нет новых проверок с доступными источниками и входными данными"
         )
         if q.get("sweeps") and (repo_sweep.gap(q) or q.get("graph_queue")):
             q["scan_pending"] = bool(q.get("graph_queue")) or any(
@@ -1933,6 +2001,10 @@ class Coordinator:
             q["missing"] = boundary.gap(
                 q, any(src.get("attachment") for src in self.sources.values())
             )
+        if q.get("amount_observations") and not q.get("active") and not q.get("local"):
+            q["missing"] = (
+                "Сверить назначение столбца суммы и этап расчёта в каждой выгрузке с входом и результатом обработчика на версии операции."
+            )
         if (q.get("code_directed") or q.get("scan_pending")) and q.get("code_gap"):
             q["missing"] = q["code_gap"]
         self.c.save(q)
@@ -1950,7 +2022,21 @@ class Coordinator:
             and e["action"]["action"] in {"lookup", "call"}
             and self.history(e["source"], e["action"])
         ]
-        reads = [e for e in scoped if routing.read_target(e)]
+        reads = [
+            e
+            for e in scoped
+            if routing.read_target(e) and source_focus.accepts(q, routing.read_target(e))
+        ]
+        if self.c.get("workbook_summaries"):
+            q["amount_observations"] = reconciliation.observations(self, q, history)
+        if q.get("plsql_only"):
+            possible_tests = any(self.catalog.get(e["source"], {}).get("checks") for e in reads)
+            q["test_gap"] = (
+                "Для прочитанных исходников PL+ нет настроенной команды тестового харнеса. "
+                "Нужен синтетический запуск с контрольной суммой и значениями на входе и выходе процедуры."
+                if reads and not possible_tests
+                else ""
+            )
         tests = [e for e in scoped if e["action"]["action"] == "test"]
         flow = {
             "checks": len(scoped),
@@ -2091,7 +2177,11 @@ class Coordinator:
         opened = [q for q in self.c.questions() if q["status"] == "открыт"]
         self.code_focus = bool(opened) and all(q.get("code_directed") for q in opened)
         git = [n for n, s in self.sources.items() if s["kind"] == "git"]
-        focused = [q for q in opened if q.get("code_directed") and not q.get("code_directions")]
+        focused = [
+            q
+            for q in opened
+            if q.get("code_directed") and not q.get("code_directions") and not q.get("plsql_only")
+        ]
         if focused and git and not any(r["kind"] == "clone" for r in self.c.rows()):
             self.c.stage("Чтение исходников до общего поиска")
             for n in git:

@@ -4,6 +4,7 @@ import ast
 import copy
 import re
 
+from . import repo_plsql
 from .common import digest
 from .trial import SHA
 
@@ -43,6 +44,17 @@ def _guard(path, text):
                 return
             expr = ast.get_source_segment(code[7:].strip(), result.test)
         else:
+            return
+    elif repo_plsql.allowed(path):
+        # Git masks literals/comments across the full PL+ file before making a receipt.
+        # Keep the safe subset to one complete numeric comparison, with no function calls.
+        match = re.fullmatch(r"(?:if|elsif)\s+(.+?)\s+then", code, re.I)
+        if not match:
+            return
+        expr = match[1].strip()
+        if expr.startswith("(") and expr.endswith(")"):
+            expr = expr[1:-1].strip()
+        if not re.fullmatch(rf"(?:{_REF}|{_LITERAL})\s*[<>]=?\s*(?:{_REF}|{_LITERAL})", expr):
             return
     elif path.endswith((".java", ".kt")):
         match = re.fullmatch(r"(?:}\s*)?(?:else\s+)?if\s*\((.+)\)\s*(?:\{.*|return\b.*)?", code)

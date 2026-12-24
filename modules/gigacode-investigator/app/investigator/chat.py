@@ -14,6 +14,7 @@ import sys
 import time
 from pathlib import Path
 
+from . import source_focus
 from .common import CASE_HOME, ID, clean, digest, dump, read_json, write
 from .prompt_input import _CLAUSES, hint_text
 
@@ -118,7 +119,7 @@ def _code_lead(text):
     line = re.sub(r",\s*пожалуйста,\s*", " ", text.strip(), flags=re.I)
     for start in (line, _PREFIX.sub("", line, count=1)):
         lead = _CODE_LEAD.sub("", start, count=1)
-        if _READ_CODE.match(lead) or _CODE_FIRST.match(lead):
+        if _READ_CODE.match(lead) or _CODE_FIRST.match(lead) or source_focus.pl_request(lead):
             return True
     return False
 
@@ -201,6 +202,16 @@ def intention(text, *, existing=False):
     ):
         return ""
     if _EXPLICIT.search(line):
+        return "start"
+    if (
+        re.match(
+            r"(?i)^(?:разберись|разбери|рассмотри|изучи|исследуй|проанализируй|проверь|выясни)\b",
+            line,
+        )
+        and not (existing and _code_lead(text[:420]))
+        and re.search(r"(?i)\.xlsx\b", text)
+        and (_DOMAIN.search(line) or re.search(r"(?i)\b(?:кейс|задолженность|погашение)\b", line))
+    ):
         return "start"
     if full_code(line):
         return "code" if existing else "start"
@@ -352,6 +363,11 @@ def _state(home, name, wait=0, *, project=None, original=None):
             while state["state"] in RUNNING and time.monotonic() < end:
                 state = wait_status(c, state, min(2, end - time.monotonic()))
         state["warnings"] = c.get("input_warnings", [])
+        for book in c.get("workbook_summaries", []):
+            state["warnings"].append(
+                f"Excel · {book['source']} · строк {book['records']}. "
+                "Сводка в локальном отчёте. Чтение таблицы само по себе не устанавливает операцию."
+            )
         if c.get("cli_unavailable"):
             state["warnings"].append(
                 "Модель недоступна. Использованы автономные проверки источников."
@@ -377,6 +393,10 @@ def summary(state):
     from .progress import RUNNING, brief
 
     lines = [f"Дело {state['case']} · {state['state']}", *(state.get("warnings") or [])]
+    if state["state"] == "готово" and any(
+        q.get("status") == "частичный" for q in state["questions"]
+    ):
+        lines.append("Отчёт сформирован. По частичным вопросам причина не установлена.")
     if state.get("ssh_request"):
         lines.append(
             "Укажите путь сообщением «Ключ SSH ~/.ssh/bitbucket». Содержимое ключа не присылайте."
@@ -395,7 +415,8 @@ def summary(state):
         lines.extend(state["matches"])
     for q in state["questions"]:
         lines.append(f"{q['id']} · {q['status']}")
-        for key in ("code_status", "code_progress", "code_gap"):
+        lines.extend(brief(line, 480) for line in q.get("amount_observations", [])[:4])
+        for key in ("code_status", "code_progress", "code_gap", "test_gap"):
             if q.get(key):
                 lines.append(brief(q[key], 350))
         if q.get("sweeps"):

@@ -157,9 +157,11 @@ def direct(q, ticket, hint, *, single, checkout):
 
 def inspect(co, q, evidence):
     """Return compact provenance, the unresolved obligation and the exact read receipts."""
-    from . import branches, code_walk, routing
+    from . import branches, code_walk, repo_plsql, routing
 
     reads = [e for e in evidence if e["owner"] == q["id"] and routing.read_target(e)]
+    if q.get("plsql_only"):
+        reads = [e for e in reads if repo_plsql.allowed(routing.read_target(e))]
     visited = {}
     for e in reads:
         path = routing.read_target(e)
@@ -189,6 +191,19 @@ def inspect(co, q, evidence):
     targets = routing.pending_targets(co.catalog, co.sources, evidence, q)
     if targets:
         gap = "Не прочитаны указанные исходники · " + ", ".join(targets)
+    elif not reads and q.get("plsql_only") and not failures:
+        from . import scm_read
+
+        if not scm_read.available(co):
+            gap = (
+                "Не удалось прочитать исходники PL+. В каталоге дела нет доступного Git или MCP чтения кода. "
+                "Укажите локальный Git через --repo или подключите поиск и чтение файлов Bitbucket."
+            )
+        else:
+            gap = (
+                "Не удалось прочитать исходный код PL+ по найденным именам. "
+                "Проверьте репозиторий, версию и путь к файлу реализации."
+            )
     elif not reads:
         gap = "Не удалось прочитать исходный код. " + (
             failures[0] if failures else "Нужен доступный репозиторий или чтение файла через MCP."
@@ -202,9 +217,10 @@ def inspect(co, q, evidence):
             if not q.get("sweeps", {}).get(n, {}).get("indexed_route")
         }
         gap = code_walk.pending(catalog, co.sources, evidence, q)
-    from . import repo_sweep
+    from . import repo_sweep, source_focus
 
-    q["code_gap"] = repo_sweep.gap(q) or gap
+    missing = source_focus.coverage(q, reads, co)
+    q["code_gap"] = repo_sweep.gap(q) or gap or missing
     return reads
 
 

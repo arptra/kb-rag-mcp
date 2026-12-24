@@ -13,7 +13,7 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from pathlib import Path, PurePosixPath
 
-from . import repo_index
+from . import repo_index, repo_plsql
 from .code_search import terms
 
 _VERSION = 2
@@ -83,7 +83,7 @@ _RULES = {
     "declaration": (
         "объявление",
         2,
-        r"\b(?:class|interface|record|func|function|def|fun|trait|struct|enum|object)\s+\w+|"
+        r"\b(?:class|interface|record|func|function|def|fun|trait|struct|enum|object|method|procedure|package|trigger)\s+\w+|"
         r"\b(?:public|protected|private|internal)\s+(?:static\s+)?[\w<>.]+\s+\w+\(",
     ),
     "return": ("возврат", 3, r"\breturn\b"),
@@ -171,12 +171,14 @@ def _analyse(data, suffix, focus, anchor, until):
     """Bound retained snippets per file, but score every line, including the last one."""
     if b"\0" in data:
         raise ValueError("binary")
-    text = data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    text = repo_plsql.source(data, suffix)
     config = suffix in _CONFIG
     if suffix == ".xml":
         text = _XML.sub(_mask, text)
+    elif suffix in repo_plsql.EXT:
+        text = repo_plsql.mask(text)
     elif not config:
-        pattern = _PY if suffix == ".py" else _SQL if suffix == ".sql" else _CODE
+        pattern = _PY if suffix == ".py" else _CODE
         text = pattern.sub(_mask, text)
     counts = Counter()
     best = {}

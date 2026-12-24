@@ -11,7 +11,7 @@ from .common import clean, write
 MAX_COUNT = 16
 MAX_BYTES = 2_000_000
 MAX_TOTAL = 8_000_000
-_TYPES = {".txt", ".md", ".log", ".json", ".jsonl", ".csv"}
+_TYPES = {".txt", ".md", ".log", ".json", ".jsonl", ".csv", ".xlsx"}
 _PRIVATE = re.compile(
     r"credential|password|private[-_ ]?key|secret|id_(rsa|ed25519)|token\.json", re.I
 )
@@ -31,15 +31,17 @@ _CSV_SECRET = re.compile(
 )
 
 
-def _read(path):
+def _read(path, info=None):
     if any(ord(c) < 32 for c in str(path)) or re.match(r"^(?://|[a-zA-Z][\w+.-]*:)", str(path)):
         raise ValueError("ожидается локальный путь")
     path = Path(path).expanduser().absolute()
     suffix = path.suffix.lower()
     if suffix not in _TYPES or _PRIVATE.search(path.name):
-        raise ValueError("ожидается файл .txt, .md, .log, .json, .jsonl или .csv без секретов")
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(
+            "ожидается файл .txt, .md, .log, .json, .jsonl, .csv или .xlsx без секретов"
+        )
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode) or (suffix == ".xlsx" and before.st_nlink != 1):
         raise ValueError("требуется обычный файл без символьных ссылок")
     resolved = path.resolve(strict=True)
     if (
@@ -49,15 +51,25 @@ def _read(path):
         or any(p.is_symlink() and str(p) not in {"/tmp", "/var"} for p in path.parents)
     ):
         raise ValueError("скрытые каталоги, системные файлы и ссылки не допускаются")
-    if info.st_size > MAX_BYTES:
+    if before.st_size > MAX_BYTES:
         raise ValueError("размер файла превышает 2 МБ")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
-        if not os.path.samestat(info, os.fstat(fd)):
+        if not os.path.samestat(before, os.fstat(fd)):
             raise ValueError("файл изменён перед чтением")
         raw = stream.read(MAX_BYTES + 1)
-        if len(raw) != info.st_size or os.fstat(fd).st_mtime_ns != info.st_mtime_ns:
+        if len(raw) != before.st_size or os.fstat(fd).st_mtime_ns != before.st_mtime_ns:
             raise ValueError("файл изменился во время чтения")
+    if suffix == ".xlsx":
+        from .workbook import convert
+
+        if info is None:
+            info = {}
+        parsed = convert(raw, info)
+        if re.fullmatch(r"attachment-[0-9]{1,18}\.xlsx", path.name, re.I):
+            info["label"] = path.name
+        suffix, text, size = _checked(".jsonl", parsed)
+        return suffix, text, max(size, len(raw))
     return _checked(suffix, raw)
 
 
@@ -76,27 +88,43 @@ def _checked(suffix, raw):
     return suffix, text, len(raw)
 
 
-def collect(paths, *, inline=()):
+def collect(paths, *, inline=(), automatic=(), workbooks=None, warnings=None):
     """Validate all records before creating the case. Never print their path or contents."""
     if len(paths) + len(inline) > MAX_COUNT:
         raise ValueError("Не более 16 вложений")
     snapshots = []
     total = 0
-    for index, item in enumerate([*paths, *inline], 1):
+    for index, item in enumerate([*paths, *inline, *automatic], 1):
+        auto = index > len(paths) + len(inline)
+        info = {}
         try:
-            if index <= len(paths):
-                suffix, text, size = _read(item)
+            if auto and len(snapshots) >= MAX_COUNT:
+                raise ValueError("Не более 16 вложений")
+            if index <= len(paths) or auto:
+                suffix, text, size = _read(item, info)
             else:
                 from .inline import checked
 
                 suffix, text, size = checked(item)
+            if total + size > MAX_TOTAL:
+                raise ValueError("Общий размер вложений превышает 8 МБ")
         except (OSError, RuntimeError, UnicodeError):
+            if auto and warnings is not None:
+                warnings.append(f"Таблица {index} недоступна для чтения.")
+                continue
             raise ValueError(f"Вложение {index} недоступно или не в UTF-8") from None
         except ValueError as exc:
+            if auto and warnings is not None:
+                warnings.append(f"Таблица {index} не подключена · {exc}")
+                continue
             raise ValueError(f"Вложение {index} · {exc}") from None
         total += size
-        if total > MAX_TOTAL:
-            raise ValueError("Общий размер вложений превышает 8 МБ")
+        if info and workbooks is not None:
+            workbooks[len(snapshots)] = info
+            if info["formulas"] and warnings is not None:
+                warnings.append(
+                    f"Таблица {index} · пропущено формульных ячеек {info['formulas']}. Формулы и их сохранённые результаты не использованы."
+                )
         snapshots.append((suffix, text))
     return snapshots
 
@@ -108,14 +136,16 @@ def next_name(sources):
     return f"attachment-{index}"
 
 
-def save(case_path, cfg, snapshots):
+def save(case_path, cfg, snapshots, *, workbooks=None):
     if not snapshots:
         return
     cfg["data_mode"] = "production"
     folder = case_path / "attachments"
     folder.mkdir(mode=0o700)
-    for suffix, text in snapshots:
+    for index, (suffix, text) in enumerate(snapshots):
         name = next_name(cfg["sources"])
+        if workbooks and index in workbooks:
+            workbooks[index]["source"] = name
         path = folder / (name + suffix)
         write(path, text)
         cfg["sources"][name] = {

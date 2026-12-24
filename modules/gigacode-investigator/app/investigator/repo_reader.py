@@ -13,7 +13,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import NamedTuple
 
-from . import code_request, repo_review
+from . import code_request, repo_plsql, repo_review
 from .common import ID, clean, digest, dump
 
 _PACKET = 24_000
@@ -41,8 +41,8 @@ def _safe(text, limit):
 
 def _lines(path, data):
     """The model sees structure alone for settings. Do not transmit comments or strings."""
-    text = data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
     suffix = Path(path).suffix.lower()
+    text = repo_plsql.source(data, suffix)
     structural = (
         suffix in repo_review._CONFIG
         or path.endswith(".gradle.kts")
@@ -63,14 +63,11 @@ def _lines(path, data):
             line = ("структура · " + (", ".join(labels) or "параметр")) if raw.strip() else ""
             yield line, line, True
         return
-    mask = (
-        repo_review._SQL
-        if suffix == ".sql"
-        else repo_review._PY
-        if suffix == ".py"
-        else repo_review._CODE
-    )
-    shown = mask.sub(repo_review._mask, text)
+    if suffix in repo_plsql.EXT:
+        shown = repo_plsql.mask(text)
+    else:
+        mask = repo_review._PY if suffix == ".py" else repo_review._CODE
+        shown = mask.sub(repo_review._mask, text)
     for raw, view in zip(io.StringIO(text), io.StringIO(shown), strict=True):
         yield raw.rstrip("\n"), _safe(view, len(view)), False
 

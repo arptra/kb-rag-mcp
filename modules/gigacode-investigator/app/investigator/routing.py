@@ -8,18 +8,20 @@ from collections import defaultdict
 from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit
 
+from . import repo_plsql, scm_read, source_focus
 from .access import ssh_url
 from .code_search import declared, terms
 from .common import clean, dump
 from .discovery import READ_VERBS, WRITE_VERBS, remote_url, repository_name, scm_tool, words
 
-CODE = {".java", ".kt", ".py", ".go", ".rs", ".js", ".ts", ".scala", ".cs", ".sql"}
+CODE = {".java", ".kt", ".py", ".go", ".rs", ".js", ".ts", ".scala", ".cs", ".sql"} | repo_plsql.EXT
 SLUG = re.compile(r"[\w.-]+(?:/[\w.-]+)?")
 SYMBOL = re.compile(r"\b(?:[A-Za-z]*[a-z][A-Z][A-Za-z0-9]*|[a-zA-Z]+(?:[_-][a-zA-Z]+)+)\b")
 _FILE = re.compile(
     r"(?<![\w/.:\\-])((?:[\w.-]+/)*[\w.-]+\.(?:"
-    + "|".join(sorted(s[1:] for s in CODE))
-    + r"))\b(?:(?::|#L)(\d{1,7}))?"
+    + "|".join(sorted(re.escape(s[1:]) for s in CODE))
+    + r"))(?![\w+])(?:(?::|#L)(\d{1,7}))?",
+    re.I,
 )
 _NAMED = re.compile(
     r"""(?ix)\b(service(?:_?(?:id|name))?|сервис[аеу]?|repo(?:sitory)?(?:_?(?:slug|name))?|репозитор(?:ий|ии|ия|ию)|репо|
@@ -98,9 +100,10 @@ def _targets(text):
         paths.append((name + ".java", int(line)))
         methods.append(name)
     for owner, name in _QUALIFIED.findall(text):
-        if "." + name not in CODE:
+        if "." + name.lower() not in CODE:
             methods.insert(0, owner + "." + name)
     methods.extend(re.findall(r"\b([a-zA-Z_]\w{1,80})\s*\(", text))
+    methods.extend(repo_plsql.hints(text))
     # The coordinator bounds work. Do not silently lose later files or repositories
     # when checking whether the operator's explicit request was actually completed.
     return tuple(list(dict.fromkeys(v)) for v in (services, repos, methods, paths))
@@ -393,6 +396,33 @@ def _business_links(obj, keywords, rejected):
 
 def graph_hits(objects, tool, query="", *, server=""):
     """Rank all typed GraphTools results before compacting. Never retain snippets or commands."""
+    if tool == "kb_system_graph":
+        # A resolved root can supply a lookup key for an existing SCM provider.
+        # Neither suggested next_calls nor clone URLs are grants to execute or fetch.
+        roots = {}
+        for obj in objects:
+            if not isinstance(obj, dict) or obj.get("status") != "ready":
+                continue
+            for node in _items(obj, "services"):
+                repo, service = _field(node, "repository"), _field(node, "id")
+                if (
+                    node.get("role") != "root"
+                    or _excluded(node)
+                    or not SLUG.fullmatch(repo)
+                    or ".." in repo
+                    or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,160}", service)
+                ):
+                    continue
+                roots[service, repo] = _hit(
+                    dict(
+                        type="Service",
+                        id=service,
+                        name=_field(node, "name"),
+                        repository=repo,
+                        commit=_field(node, "commit"),
+                    )
+                )
+        return list(roots.values())[:MAX_HITS]
     if not _graph_kind(server, tool):
         return []
     keywords = terms(query if isinstance(query, str) else "")
@@ -699,7 +729,9 @@ _DOMAIN = (
     (r"двойн|дважды|дубл|повтор|идемпот", "duplicate idempotency retry"),
     (r"проводк|зачисл", "posting ledger"),
     (r"кредит|займ", "loan credit"),
-    (r"погаш", "repayment"),
+    (r"погаш|гашени", "repayment"),
+    (r"задолж|долг|просроч", "debt"),
+    (r"распредел", "distribution distr"),
     (r"процент|ставк", "interest rate"),
     (r"график", "schedule"),
     (r"штраф|пени|просроч", "penalty overdue"),
@@ -1021,7 +1053,8 @@ def _request(q):
     # Memory hints are search suggestions. They cannot impose an extra checkout or file.
     prompt = q.get("code_hints") or ""
     quote = q.get("quote", "")
-    return prompt if quote in prompt else prompt + "\n" + quote
+    text = prompt if quote in prompt else prompt + "\n" + quote
+    return "\n".join([text, *q.get("source_symbols", [])])
 
 
 def _aliases(name, src, catalog):
@@ -1082,9 +1115,16 @@ def pending_targets(catalog, sources, evidence, q):
     """What explicit repository/file requests still have no source read in this question?"""
     text = _request(q)
     _, repos, _, paths = _targets(text)
+    paths = [p for p in paths if source_focus.accepts(q, p[0])]
     bindings = _repo_paths(text, repos, paths)
     bitbucket = bool(re.search(r"\b(?:bitbucket|битбакет)", text, re.I))
-    reads = [row for row in evidence if row["owner"] == q["id"] and read_target(row)]
+    reads = [
+        row
+        for row in evidence
+        if row["owner"] == q["id"]
+        and read_target(row)
+        and source_focus.accepts(q, read_target(row))
+    ]
     missing = []
     if (checkout := q.get("requested_checkout")) and not any(
         e["source"] == checkout and e.get("git") for e in reads
@@ -1109,9 +1149,10 @@ def next_step(catalog, sources, evidence, q, initial, *, fallback, permitted=Non
     """Best untried action from current receipts, subject to coordinator budgets."""
     owned = [e for e in evidence if e["owner"] == q["id"]]
     seen = {(e["source"], dump(e["action"])) for e in evidence}
-    reads = [e for e in owned if read_target(e)]
+    reads = [e for e in owned if read_target(e) and source_focus.accepts(q, read_target(e))]
     text = _request(q)
     services, repos, methods, paths = _targets(text)
+    paths = [p for p in paths if source_focus.accepts(q, p[0])]
     bindings = _repo_paths(text, repos, paths)
     bitbucket = bool(re.search(r"\b(?:bitbucket|битбакет)", text, re.I))
     checkout = q.get("requested_checkout")
@@ -1135,7 +1176,10 @@ def next_step(catalog, sources, evidence, q, initial, *, fallback, permitted=Non
         if source not in catalog or sources.get(source, {}).get("auto_reads") is False:
             return False
         src = sources.get(source, {})
-        if raw.get("action") == "read" and harness_entry(src, raw.get("path", ""), paths):
+        if raw.get("action") == "read" and (
+            harness_entry(src, raw.get("path", ""), paths)
+            or not source_focus.accepts(q, raw["path"])
+        ):
             return False
         if (
             repos
@@ -1511,6 +1555,8 @@ def next_step(catalog, sources, evidence, q, initial, *, fallback, permitted=Non
                     raw = {"source": name, "action": "search", "query": query}
                     offer(66 + score - position * 10, raw, e, reason + ", найти реализацию в коде")
 
+    if required and not any(e.get("git") for e in reads) and (not configured or fallback):
+        scm_read.propose(catalog, sources, owned, q, repos, methods, offer)
     if fallback and not reads and not repos and len(configured) == 1:
         keys = " ".join(dict.fromkeys([*symbols, initial]))[:240].strip()
         if keys:

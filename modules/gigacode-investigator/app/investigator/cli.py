@@ -738,7 +738,26 @@ def main(argv=None, *, chat_project=None):
             for option in ("memory", "speculation"):
                 if getattr(a, option) is not None:
                     cfg[option] = getattr(a, option)
-            snapshots = attachments.collect(a.evidence, inline=blocks)
+            from .prompt_input import hint_text, workbook_mentions
+
+            ticket = ticket_text(a.ticket) if a.ticket else clean(a.complaint).strip()
+            if not ticket or len(ticket.encode()) > 500_000:
+                raise ValueError("Нужна непустая жалоба до 500 КБ")
+            hint = hint_text(a.hint or "")
+            ticket, tables = workbook_mentions(
+                ticket, ticket=a.ticket, known=a.evidence, warnings=warnings
+            )
+            hint, extras = workbook_mentions(hint, known=[*a.evidence, *tables], warnings=warnings)
+            workbooks = {}
+            snapshots = attachments.collect(
+                a.evidence,
+                inline=blocks,
+                automatic=[*tables, *extras],
+                workbooks=workbooks,
+                warnings=warnings,
+            )
+            if not snapshots and (tables or extras or "[таблица Excel]" in ticket + hint):
+                cfg["data_mode"] = "production"
             if (
                 from_chat
                 and not a.repo
@@ -770,14 +789,8 @@ def main(argv=None, *, chat_project=None):
                 if not 1 <= a.max_workers <= 32:
                     raise ValueError("max-workers должен быть от 1 до 32")
                 cfg["workers"] = a.max_workers
-            from .prompt_input import hint_text
-
             if from_chat and a.repo:
                 cfg["sources"]["workspace"]["checks"] = {}
-            hint = hint_text(a.hint or "")
-            ticket = ticket_text(a.ticket) if a.ticket else clean(a.complaint).strip()
-            if not ticket or len(ticket.encode()) > 500_000:
-                raise ValueError("Нужна непустая жалоба до 500 КБ")
             slug = (
                 re.sub(r"[^a-zA-Z0-9_-]+", "-", (a.ticket.stem if a.ticket else "case")).strip("-")[
                     :35
@@ -789,7 +802,9 @@ def main(argv=None, *, chat_project=None):
             c.ssh_key = key
             with c.lock() as lock:
                 override_test = bool(snapshots) and cfg.get("data_mode") == "test"
-                attachments.save(c.path, cfg, snapshots)
+                attachments.save(c.path, cfg, snapshots, workbooks=workbooks)
+                if workbooks:
+                    c.put("workbook_summaries", list(workbooks.values()))
                 c.put("config", cfg)
                 if chat_project:
                     c.put("chat_project", str(chat_project))

@@ -89,7 +89,7 @@ def entries(q):
     return list(
         dict.fromkeys(
             key
-            for text in dict.fromkeys(texts)
+            for text in dict.fromkeys([*texts, *q.get("source_symbols", [])])
             for key in _keys(text, q.get("code_required"), text in q.get("code_directions", ()))
         )
     )
@@ -141,7 +141,7 @@ def _rows(event):
 
 def _matches(key, row):
     path, _, number = key.partition(":")
-    if PurePosixPath(path).suffix in routing.CODE:
+    if PurePosixPath(path).suffix.lower() in routing.CODE:
         return ("/" + row.path).endswith("/" + path) and (not number or int(number) == row.line)
     owner, _, name = key.rpartition(".")
     if owner:

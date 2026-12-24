@@ -7,6 +7,7 @@ import math
 import re
 from collections import Counter
 
+from . import repo_plsql
 from .common import clean
 
 _WORD = re.compile(r"[^\W_]+")
@@ -56,7 +57,11 @@ class CodeSearch:
         # A filename from the ticket can be relative to a nested source root.
         # Match complete path components, never a similar test or backup file.
         file_query = re.fullmatch(
-            r"([\w./-]+\.(?:java|kt|py|go|rs|js|ts|scala|cs|sql))(?:#(\w+))?", query
+            r"([\w./-]+\.(?:java|kt|py|go|rs|js|ts|scala|cs|"
+            + "|".join(sorted(re.escape(x[1:]) for x in repo_plsql.EXT))
+            + r"))(?:#(\w+))?",
+            query,
+            re.I,
         )
         self.filename = file_query[1] if file_query else ""
         if file_query:

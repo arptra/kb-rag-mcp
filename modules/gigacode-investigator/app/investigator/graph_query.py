@@ -11,13 +11,13 @@ from itertools import tee
 from pathlib import Path, PurePosixPath
 from time import monotonic
 
-from . import repo_index, repo_review
+from . import repo_index, repo_plsql, repo_review
 from .common import clean
 from .routing import CODE, code_path
 
 CATALOG = {
-    "symbols": "Точное имя символа с учётом регистра. Без term перечисляет все символы.",
-    "callers": "Имя вызываемого метода. owner и scope показывают, откуда его вызывают.",
+    "symbols": "Точное имя. Для PL+ и PL/SQL допустимо Пакет.Процедура без учёта регистра.",
+    "callers": "Имя или PL-пакет.метод. owner и scope показывают, откуда его вызывают.",
     "callees": "Какие методы вызывает указанный метод. term — метод или Класс.метод.",
     "implementations": "Имя интерфейса или базового класса. owner — возможная реализация.",
     "routes": "Точный ключ маршрута, очереди или топика. Без term перечисляет все ключи.",
@@ -28,7 +28,7 @@ CATALOG = {
     "candidates": "Файлы по приоритету, причины и сигналы проверки. term — точный путь или пусто.",
     "path": "Путь по найденным связям до файла. Нужен полный относительный путь из индекса.",
     "file": "Строки исходника по пути или путь:строка. Литералы, комментарии и конфиги закрыты.",
-    "search": "Точная подстрока в открытой части кода. По одной записи на совпадающую строку.",
+    "search": "Подстрока в открытом коде. В PL+ и PL/SQL регистр не важен.",
 }
 _MAX = 5200
 _STRIDE = 1 << 22  # larger than the maximum number of lines in a supported blob
@@ -51,23 +51,32 @@ def _check(until):
         raise TimeoutError
 
 
-def _symbols(conn, tool, term, offset):
+def _symbols(conn, tool, term, offset, plsql_only=False):
     where = ["f.state='indexed'"]
     args = []
     if tool in _KINDS:
         where.append("s.kind=?")
         args.append(_KINDS[tool])
+    if plsql_only:
+        where.append("EXISTS (SELECT 1 FROM pl_symbols p WHERE p.symbol_id=s.rowid)")
     if term:
+        pl = repo_plsql.lookup(term)
         if tool == "callees":
             owner, _, scope = term.rpartition(".")
-            where.append("s.scope=?")
+            exact = "s.scope=?"
             args.append(scope)
             if owner:
-                where.append("s.owner=?")
+                exact += " AND s.owner=?"
                 args.append(owner)
+            column = "caller" if "." in pl else "scope"
         else:
-            where.append("s.name=?")
+            exact = "s.name=?"
             args.append(term)
+            column = "target" if "." in pl else "short"
+        if pl and tool in {"symbols", "callers", "callees", "sql"}:
+            exact = f"(({exact}) OR s.rowid IN (SELECT symbol_id FROM pl_symbols WHERE {column}=?))"
+            args.append(pl)
+        where.append(exact)
     # Only fixed SQL fragments above can enter the statement. All terms are bound values.
     return conn.execute(
         "SELECT f.path,s.line,s.kind,s.name,s.owner,s.scope FROM symbols s JOIN files f ON f.id=s.file_id "
@@ -176,7 +185,7 @@ def _sql(conn, task, tool, term, offset, result):
         return _candidates(conn, task, term, offset)
     if tool == "path":
         return _path(conn, task, term, offset)
-    return _symbols(conn, tool, term, offset)
+    return _symbols(conn, tool, term, offset, result.get("plsql_only", False))
 
 
 def _visible(path):
@@ -190,15 +199,12 @@ def _visible(path):
 def _lines(data, path, until):
     """Mask entire literals first, including multiline strings crossing page boundaries."""
     ext = PurePosixPath(path).suffix.lower()
-    pattern = (
-        repo_review._PY
-        if ext == ".py"
-        else repo_review._SQL
-        if ext == ".sql"
-        else repo_review._CODE
-    )
-    text = data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
-    masked = pattern.sub(repo_review._mask, text)
+    text = repo_plsql.source(data, ext)
+    if ext in repo_plsql.EXT:
+        masked = repo_plsql.mask(text)
+    else:
+        pattern = repo_review._PY if ext == ".py" else repo_review._CODE
+        masked = pattern.sub(repo_review._mask, text)
     for n, line in enumerate(io.StringIO(masked), 1):
         if n % 64 == 1:
             _check(until)
@@ -216,9 +222,9 @@ def _lines(data, path, until):
         yield n, clean(line)
 
 
-def _file(root, conn, term, offset, until):
+def _file(root, conn, term, offset, until, plsql_only=False):
     match = re.fullmatch(r"([^:]+)(?::([1-9]\d{0,8}))?", term)
-    if not match or not _visible(match[1]):
+    if not match or not _visible(match[1]) or (plsql_only and not repo_plsql.allowed(match[1])):
         raise _RequestError(
             "Нужен путь к исходнику. Для конфигурации доступны только символы и связи."
         )
@@ -254,7 +260,12 @@ def _search(root, conn, term, offset, until, result):
     files = conn.execute(
         "SELECT id,path,oid FROM files WHERE state='indexed' AND id>? ORDER BY id", (start,)
     )
-    rows, ids = tee(row for row in files if _visible(row["path"]))
+    rows, ids = tee(
+        row
+        for row in files
+        if _visible(row["path"])
+        and (not result.get("plsql_only") or repo_plsql.allowed(row["path"]))
+    )
     with closing(repo_index.blobs(root, (r["oid"] for r in ids), until)) as blobs:
         for row in rows:
             ident, path, oid = row
@@ -267,7 +278,9 @@ def _search(root, conn, term, offset, until, result):
             for n, line in _lines(blob[1], path, until):
                 if ident == start + 1 and n <= skipped:
                     continue
-                position = line.find(term)
+                position = (
+                    line.lower().find(term.lower()) if repo_plsql.allowed(path) else line.find(term)
+                )
                 if position >= 0:
                     left = max(0, position - 80)
                     yield {"path": path, "line": n, "text": line[left : position + len(term) + 100]}
@@ -333,8 +346,15 @@ def query(
             conn.execute("BEGIN")
             meta = dict(conn.execute("SELECT key,value FROM meta"))
             result.update(sha=meta["sha"], inventory_complete=meta.get("inventory_complete") == "1")
+            if (
+                conn.execute("SELECT 1 FROM sqlite_master WHERE name='scan_bookmarks'").fetchone()
+                and conn.execute(
+                    "SELECT 1 FROM scan_bookmarks WHERE task=? AND stage='plsql_only'", (task,)
+                ).fetchone()
+            ):
+                result["plsql_only"] = True
             if tool == "file":
-                lookup = _file(root, conn, term, offset, until)
+                lookup = _file(root, conn, term, offset, until, result.get("plsql_only", False))
             elif tool == "search":
                 lookup = _search(root, conn, term, offset, until, result)
             else:

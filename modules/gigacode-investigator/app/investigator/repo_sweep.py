@@ -8,14 +8,15 @@ import sqlite3
 import time
 from contextlib import closing
 
-from . import code_walk, repo_graph, repo_index, repo_review, routing
+from . import code_walk, repo_graph, repo_index, repo_plsql, repo_review, routing, source_focus
 from .code_search import terms
 from .common import clean, digest
 
 
 def context(co, q):
     text = q.get("code_hints") or q.get("quote", "")
-    entries = code_walk.entries(q)
+    learned = q.get("source_symbols", []) if q.get("plsql_only") else []
+    entries = list(dict.fromkeys([*repo_plsql.hints(text), *learned, *code_walk.entries(q)]))
     if co.production:
         entries = [s for s in entries if not co.scope.contains(s)]
     aliases = " ".join(
@@ -26,7 +27,8 @@ def context(co, q):
             [*entries, *aliases.split(), co.scope.topic(text) if co.production else text[:400]]
         )
     ).strip()
-    return entries, routing._targets(text)[3], focus
+    paths = [pair for pair in routing._targets(text)[3] if source_focus.accepts(q, pair[0])]
+    return entries, paths, focus
 
 
 def database(case, name, sha):
@@ -38,13 +40,26 @@ def deadline(co):
     return time.monotonic() + max(0, co.c.deadline - time.time())
 
 
-def _scan(root, db, out, sha, task, entries, paths, focus, until, progress):
+def _scan(root, db, out, sha, task, entries, paths, focus, until, progress, plsql_only=False):
     summary = repo_index.build(root, sha, db, until, progress=progress)
     if not summary["complete"]:
         return summary
     summary["phase"] = "graph"
-    if not repo_graph.expand(db, task, focus, entries, paths, terms(focus), until, progress):
+    if not repo_graph.expand(
+        db, task, focus, entries, paths, terms(focus), until, progress, plsql_only=plsql_only
+    ):
         return summary
+    with closing(repo_graph.connect(db, until)) as con:
+        summary["plsql"] = (
+            plsql_only
+            or any(
+                con.execute(
+                    "SELECT 1 FROM pl_symbols WHERE target=? OR short=? LIMIT 1", (key, key)
+                ).fetchone()
+                for key in (repo_plsql.lookup(e) for e in entries)
+            )
+            or any(repo_plsql.allowed(path) for path, _ in paths)
+        )
     summary["phase"] = "static"
     repo_review.review(root, db, task, until, progress=progress)
     summary.update(repo_graph.statistics(db, task))
@@ -100,7 +115,8 @@ async def ensure(co, q, name):
         return
     db = database(co.c, name, sha)
     entries, paths, focus = context(co, q)
-    task = digest([db.name, q["id"], entries, paths, focus, repo_review._VERSION])
+    plsql_only = bool(q.get("plsql_only"))
+    task = digest([db.name, q["id"], entries, paths, focus, repo_review._VERSION, plsql_only])
     async with co.scan_locks.setdefault(name, asyncio.Lock()):
         if task in co.scanned and q.get("sweeps", {}).get(name, {}).get("task") == task:
             return
@@ -137,11 +153,12 @@ async def ensure(co, q, name):
                 focus,
                 deadline(co),
                 progress,
+                plsql_only,
             )
             s.update(data)
             # Use paginated graph tools instead of re-running whole-tree search per symbol.
             s["indexed_route"] = s["phase"] == "ready" and (
-                s["full"] or s["indexed"] > 128 or s["lines"] > 20000
+                s["full"] or s.get("plsql") or s["indexed"] > 128 or s["lines"] > 20000
             )
             co.c.event(q["id"], describe(name, s))
         except (ValueError, OSError, sqlite3.Error) as exc:
@@ -150,7 +167,43 @@ async def ensure(co, q, name):
         co.c.save(q)
 
 
-def _locations(c, task, paths, query, fixture, external):
+def _pl_locations(c, task, anchors):
+    """Look up actual definitions before callers, including distant routines in the same package."""
+    keys = list(
+        dict.fromkeys(
+            repo_plsql.key(x)
+            for x in anchors
+            if not routing.code_path(x.partition(":")[0]) and re.fullmatch(r"[\w$.#]+", x)
+        )
+    )
+    parts = {name for entry in keys if "." in entry for name in entry.split(".")}
+    keys = [key for key in keys if key and key not in parts]
+    for kind, reason in (
+        ("method", "тело PL"),
+        ("call", "вызов PL"),
+        ("type", "пакет PL"),
+        ("ref", "объявление PL"),
+    ):
+        for key in keys:
+            column = "target" if "." in key else "short"
+            yield from c.execute(
+                f"""SELECT f.path,s.line,? reason FROM pl_symbols p
+                JOIN symbols s ON s.rowid=p.symbol_id JOIN files f ON f.id=s.file_id
+                JOIN ranks r ON r.file_id=f.id AND r.task=?
+                WHERE p.{column}=? AND s.kind=? ORDER BY r.score DESC,f.id,s.line""",
+                (reason + " · " + key, task, key, kind),
+            )
+    for key in keys:
+        for stem in key.split("."):
+            yield from c.execute(
+                """SELECT f.path,1 AS line,'имя файла PL' reason
+                FROM pl_files p JOIN files f ON f.id=p.file_id
+                WHERE p.stem=? ORDER BY f.id""",
+                (stem,),
+            )
+
+
+def _locations(c, task, paths, query, fixture, external, pl_anchors=()):
     # An exact file or declaration must never be displaced by a relevance score.
     for target, line in paths:
         for row in c.execute(
@@ -159,6 +212,8 @@ def _locations(c, task, paths, query, fixture, external):
             (target, target, target),
         ):
             yield dict(path=row[0], line=line or 1, reason="файл из обращения")
+    if pl_anchors:
+        yield from _pl_locations(c, task, pl_anchors)
     if (
         isinstance(fixture, dict)
         and isinstance(fixture.get("path"), str)
@@ -208,7 +263,15 @@ def lead(co, q, owned, only=None, query=""):
             for r in owned
             if r.get("source") == name and routing.read_target(r) and r.get("version") == s["sha"]
         ]
-        paths = routing._targets(q.get("code_hints", ""))[3]
+        paths = [
+            pair
+            for pair in routing._targets(q.get("code_hints", ""))[3]
+            if source_focus.accepts(q, pair[0])
+        ]
+        pl_anchors = []
+        if s.get("plsql") or q.get("plsql_only"):
+            reads = [r for r in reads if source_focus.accepts(q, routing.read_target(r))]
+            pl_anchors = [*context(co, q)[0], query]
         promoted = any(
             (r.get("artifact") or "").startswith("Граф исходников · цитата модели") for r in reads
         )
@@ -230,11 +293,19 @@ def lead(co, q, owned, only=None, query=""):
                 c.execute("PRAGMA query_only=ON")
                 c.set_progress_handler(lambda: int(time.time() >= co.c.deadline), 2000)
                 for site in _locations(
-                    c, s["task"], paths, query, co.sources[name].get("fixture"), external
+                    c,
+                    s["task"],
+                    paths,
+                    query,
+                    co.sources[name].get("fixture"),
+                    external,
+                    pl_anchors,
                 ):
                     path = site["path"]
-                    if not routing.code_path(path) or routing.harness_entry(
-                        co.sources[name], path, paths
+                    if (
+                        not source_focus.accepts(q, path)
+                        or not routing.code_path(path)
+                        or routing.harness_entry(co.sources[name], path, paths)
                     ):
                         continue
                     if (
@@ -306,10 +377,18 @@ def check_dispatch(co, q, decision, reads):
         if not method:
             return
         name, line, owner = method
-        count, distinct_owner = c.execute(
-            """SELECT count(*),sum(owner=?) FROM symbols WHERE name=? AND kind='method'""",
-            (owner, name),
-        ).fetchone()
+        if repo_plsql.allowed(path):
+            count, distinct_owner = c.execute(
+                """SELECT count(*),sum(upper(s.owner)=?)
+                FROM pl_symbols p JOIN symbols s ON s.rowid=p.symbol_id
+                WHERE p.short=? AND s.kind='method'""",
+                (owner.upper(), name.upper()),
+            ).fetchone()
+        else:
+            count, distinct_owner = c.execute(
+                """SELECT count(*),sum(owner=?) FROM symbols WHERE name=? AND kind='method'""",
+                (owner, name),
+            ).fetchone()
     if count < 2:
         return
     if any(
@@ -339,7 +418,11 @@ def check_dispatch(co, q, decision, reads):
         and owner
         and distinct_owner == 1
         and isinstance(quote, str)
-        and re.search(r"(?<![\w$])" + re.escape(owner) + r"(?![\w$])", quote)
+        and re.search(
+            r"(?<![\w$])" + re.escape(owner) + r"(?![\w$])",
+            quote,
+            re.I if repo_plsql.allowed(path) else 0,
+        )
     ):
         return
     raise ValueError(

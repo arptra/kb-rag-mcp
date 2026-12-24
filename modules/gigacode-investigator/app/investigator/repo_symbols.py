@@ -10,6 +10,8 @@ import tokenize
 from collections.abc import Iterable
 from pathlib import PurePosixPath
 
+from . import repo_plsql
+
 _ID = re.compile(r"(?:[^\W\d]|\$)[\w$]{0,159}")
 _CONTROL = set(
     "if else do for foreach while switch when try catch finally throw return yield new typeof "
@@ -595,9 +597,8 @@ def extract(path: str, text: str) -> Iterable[tuple[str, str, int, str, str]]:
         yield from _python(text)
     elif suffix == ".xml":
         yield from _xml(text)
-    elif suffix == ".sql":
-        for name, kind, n in _tables(text, 1):
-            yield name, kind, n, "", ""
+    elif suffix in repo_plsql.EXT:
+        yield from repo_plsql.extract(path, text)
     elif suffix in {".properties", ".yml", ".yaml", ".json"}:
         yield from _config(text, suffix in {".yaml", ".yml"})
     elif suffix in {".java", ".kt", ".kts", ".go", ".rs", ".ts", ".js", ".cs", ".scala", ".gradle"}:
