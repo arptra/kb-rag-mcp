@@ -32,6 +32,12 @@ KINDS = {"files", "git", "history_files", "lookup", "kb_http", "graph_http", "mc
 
 
 def clean(value):
+    # Never persist one-time login links, including stderr embedded in a CLI error.
+    value = re.sub(
+        r"(?i)https?://[^/\s]+/(?:services/gigacode/add-account|oauth2?/authorize|device/login)\?[^\s]+",
+        "[ссылка входа скрыта]",
+        value,
+    )
     value = re.sub(r"(?i)\bBearer\s+[^\s,\"';]+", "Bearer [скрыто]", value)
     value = SECRET.sub(r"\1[скрыто]", value)
     value = re.sub(r"(https?://)[^/@\s]+:[^/@\s]+@", r"\1", value)

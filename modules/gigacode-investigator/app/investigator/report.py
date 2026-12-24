@@ -64,6 +64,8 @@ def render(c):
         lines.append("- " + warning)
     if c.get("cli_unavailable"):
         lines += ["Модель CLI не запущена. Выполнены автономные проверки источников.", ""]
+        if str(c.get("cli_unavailable")).startswith("GigaCode "):
+            lines.extend([c.get("cli_unavailable"), ""])
     access = c.get("access", {})
     for name in sorted(set(registry) | set(reasons)):
         info = registry.get(name, {})

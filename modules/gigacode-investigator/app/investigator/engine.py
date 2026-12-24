@@ -125,7 +125,7 @@ class Coordinator:
             tag += "-direction-" + str(self.c.get("code_cursor"))
         if self.c.get("key_attempt"):
             tag += "-key-" + str(self.c.get("key_attempt"))
-        return await self.c.attempt(
+        result = await self.c.attempt(
             qid,
             tag,
             role,
@@ -145,6 +145,16 @@ class Coordinator:
                 "version": self.c.get("cli_version", "неизвестна"),
             },
         )
+
+        if (
+            result
+            and result.get("cli_blocked") in ("storage", "login")
+            and not self.c.get("cli_unavailable")
+        ):
+            self.c.put("cli_unavailable", result["error"])
+            self.c.put("cli_version", "")
+            self.c.event("*", result["error"] + " Продолжаю автономную проверку источников.")
+        return result
 
     def permitted(self, name, job):
         if not getattr(self, "production", False):

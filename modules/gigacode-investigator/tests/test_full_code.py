@@ -146,7 +146,7 @@ class FullCode(unittest.TestCase):
         folder.mkdir()
         for i in range(140):
             (folder / f"handler{i}.py").write_text(
-                "def decide_loan(loan):\\n    if loan['amount'] > 1000: return 'declined'\\n"
+                "def decide_loan(loan):\n    if loan['amount'] > 1000: return 'declined'\n"
             )
         for name in ("credit.py", "runner.py"):
             (h.repo / name).write_text(
@@ -261,6 +261,47 @@ class FullCode(unittest.TestCase):
         self.assertTrue(res[1]["result"]["tools"][0]["annotations"]["readOnlyHint"])
         self.assertIn("CreditPolicy.java", res[2]["result"]["content"][0]["text"])
         self.assertNotIn("Расследуй", res[3]["result"]["content"][0]["text"])
+
+    def test_cli_storage_error_continues_offline_and_resumes(self):
+        h = self.h
+        h.model.write_text("""#!/usr/bin/env python3
+import sys
+if '--version' in sys.argv or '--help' in sys.argv:
+    print('cli')
+else:
+    print('SecretPersistenceError: GigaCode protected storage is unavailable.',file=sys.stderr)
+    sys.exit(1)
+""")
+        q = h.run_cli("run", "--complaint", TICKET)
+        self.assertEqual(q["sweeps"]["loans"]["reviewed"], 5)
+        self.assertTrue(q["scan_pending"])
+        self.assertTrue(h.paths)
+        self.assertEqual(sum(bool(r.get("cli_blocked")) for _, _, _, r in h.rows), 1)
+        self.assertIn("защищённое хранилище", (h.case / "report.md").read_text())
+        h.model.write_text(MODEL)
+        q = h.run_cli("resume", h.case.name)
+        self.assertEqual(q["sweeps"]["loans"]["llm_files"], 5)
+        self.assertEqual(sum(k == "clone" for _, k, _, _ in h.rows), 1)
+
+    def test_cli_login_link_is_not_persisted_or_mistaken_for_a_model_refusal(self):
+        from unittest.mock import patch
+
+        from investigator import worker
+        from investigator.common import clean
+
+        link = "https://gitverse.ru/services/gigacode/add-account?code=FAKE-NONCE&state=PRIVATE"
+        error = clean(
+            "Failed to open browser automatically. Please open this URL manually: " + link
+        )
+        self.assertNotIn("FAKE-NONCE", error)
+        self.assertNotIn("PRIVATE", error)
+        cli = {"command": "gigacode", "args": []}
+        with patch.object(worker, "proc", return_value=(1, "", error)):
+            r = worker.model(cli, "smoke", {}, 1)
+            self.assertEqual(r["cli_blocked"], "login")
+        with patch.object(worker, "proc", return_value=(0, json.dumps(dict(missing=error)), "")):
+            r = worker.model(cli, "smoke", {}, 1)
+            self.assertNotIn("cli_blocked", r)
 
     def test_chat_followup_reuses_checkout_after_previous_reads(self):
         h = self.h

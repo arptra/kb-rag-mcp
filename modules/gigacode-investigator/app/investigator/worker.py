@@ -81,7 +81,28 @@ def model(cli, role, payload, timeout, legacy=False, previous=False):
         + dump(payload).replace("@", "\\u0040")
     )
     with tempfile.TemporaryDirectory(prefix="investigate-cli-") as cwd:
-        code, out, err = proc([cli["command"], *cli["args"]], cwd, prompt + "\n", timeout)
+        # Leave the worker enough time to classify a CLI login timeout and publish
+        # its receipt before SIGALRM. The overall timeout still belongs to the case.
+        budget = timeout - min(0.5, timeout / 10)
+        code, out, err = proc([cli["command"], *cli["args"]], cwd, prompt + "\n", budget)
+    # Only trust a failing process and its diagnostic stream. An answer from
+    # the model claiming unavailable tools cannot disable the coordinator.
+    if code and "SecretPersistenceError: GigaCode protected storage is unavailable" in err:
+        return dict(
+            response(
+                code=code,
+                err="GigaCode не открыл защищённое хранилище. Проверьте доступ в текущей сессии CLI.",
+            ),
+            cli_blocked="storage",
+        )
+    if code and "Failed to open browser automatically" in err and "[ссылка входа скрыта]" in err:
+        return dict(
+            response(
+                code=code,
+                err="GigaCode запрашивает вход. После авторизации продолжите расследование.",
+            ),
+            cli_blocked="login",
+        )
     if code == 55 and "--max-tool-calls" in cli["args"]:
         return response(
             code=code,
