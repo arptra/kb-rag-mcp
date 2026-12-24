@@ -49,6 +49,44 @@ def clean(value):
     return "".join(c for c in value if c >= " " or c in "\n\t")
 
 
+_SENSITIVE_KEY = re.compile(r"(?:password|passwd|secret|token|api[_-]?key|authorization)$", re.I)
+_SCHEMA_TYPES = {"string", "number", "integer", "boolean", "array", "object", "null"}
+
+
+def clean_json(text, *, embedded=True):
+    """Redact MCP values before serializing. Never run a password regex over JSON syntax."""
+    if not text.lstrip().startswith(("{", "[")):
+        return clean(text)
+
+    def scrub(value, properties=False):
+        if isinstance(value, list):
+            return [scrub(item) for item in value]
+        if isinstance(value, str):
+            # MCP text blocks can themselves carry a serialized schema or document.
+            return clean_json(value, embedded=False) if embedded else clean(value)
+        if not isinstance(value, dict):
+            return value
+        obj = {}
+        for name, item in value.items():
+            if _SENSITIVE_KEY.search(name):
+                if properties and isinstance(item, dict):
+                    # Retain only the field's structural type, never a default, example or enum.
+                    kind = item.get("type")
+                    obj[name] = (
+                        {"type": kind} if isinstance(kind, str) and kind in _SCHEMA_TYPES else {}
+                    )
+                else:
+                    obj[name] = "[скрыто]"
+            else:
+                obj[clean(name)] = scrub(item, name == "properties")
+        return obj
+
+    try:
+        return json.dumps(scrub(json.loads(text)), ensure_ascii=False)
+    except (ValueError, RecursionError):
+        return clean(text)
+
+
 def dump(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
@@ -361,7 +399,7 @@ def config(path=None, repo=None):
     return cfg
 
 
-def proc(argv, cwd, stdin="", timeout=90, env=None, cap=LIMIT):
+def proc(argv, cwd, stdin="", timeout=90, env=None, cap=LIMIT, *, json_stdout=False):
     """Drain both pipes without buffering unbounded output; kill the process group on timeout."""
     if timeout <= 0:
         return 124, "", "Бюджет времени исчерпан"
@@ -407,9 +445,9 @@ def proc(argv, cwd, stdin="", timeout=90, env=None, cap=LIMIT):
             child.stdout.close()
             child.stderr.close()
     out, err = (
-        clean(bytes(v[:cap]).decode(errors="replace"))
+        (clean_json if json_stdout and n == 0 else clean)(bytes(v[:cap]).decode(errors="replace"))
         + ("\n[вывод усечён]" if len(v) > cap else "")
-        for v in output
+        for n, v in enumerate(output)
     )
     return code, out, err
 

@@ -480,6 +480,11 @@ def main():
     try:
         print(json.dumps(run(json.load(sys.stdin)), ensure_ascii=False))
     except Exception as exc:
+        if isinstance(exc, ValueError) and str(exc).startswith("Ошибка инструмента MCP: "):
+            # FastMCP and its SDK share stderr with the worker. Their logs can fill
+            # the error buffer before the actual tool diagnostic reaches the parent.
+            print(json.dumps({"tool_error": str(exc)[:800]}, ensure_ascii=False))
+            return
         sys.exit(
             str(exc)
             if isinstance(exc, ValueError)

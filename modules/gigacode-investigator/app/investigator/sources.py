@@ -16,7 +16,7 @@ from time import monotonic
 from . import repo_plsql
 from .access import git_env
 from .code_search import CodeSearch
-from .common import LIMIT, clean, dump, proc
+from .common import LIMIT, clean, clean_json, dump, proc
 
 SKIP = {
     ".git",
@@ -85,7 +85,7 @@ def eligible(p):
 def response(out="", *, code=0, err="", version="", command=None):
     return {
         "code": code,
-        "out": clean(out)[:LIMIT],
+        "out": (clean_json(out) if command and command[0] == "MCP" else clean(out))[:LIMIT],
         "error": clean(err)[:1600],
         "version": version,
         "command": command or [],
@@ -141,6 +141,7 @@ def mcp_request(source, action, timeout):
             dump({"source": source, "action": action, "timeout": timeout}),
             timeout,
             cap=2_000_000,
+            json_stdout=True,
         )
     command = ["MCP", source["server"], action.get("tool", "tools/list")]
     if code:
@@ -153,6 +154,8 @@ def mcp_request(source, action, timeout):
             err="Каталог или ответ MCP превысил лимит либо не является JSON",
             command=command,
         )
+    if isinstance(data.get("tool_error"), str):
+        return response(code=1, err=data["tool_error"], command=command)
     if "tools" in data:
         return dict(response(", ".join(data["tools"]), command=command), tools=data["tools"])
     return dict(

@@ -49,6 +49,16 @@ def tools():
             ),
             ["feature"],
         ),
+        # A real catalogue may advertise this unrelated tool alongside normal KB reads.
+        definition(
+            "kb_run_context_benchmark",
+            dict(
+                password=dict(
+                    type="string", default="NOT_A_REAL_VALUE", examples=["PRIVATE_EXAMPLE"]
+                )
+            ),
+            ["password"],
+        ),
     ]
 
 
@@ -82,6 +92,8 @@ for line in sys.stdin:
             value="Error calling tool 'kb_system_graph': 'Unknown service: missing.app'"
         else:
             value=json.dumps(dict(status='needs_service',candidate_services=[dict(id='loan',name='Loan')]))
+        if fail:
+            print('FastMCP server diagnostics ' * 180, file=sys.stderr, flush=True)
         result={'content':[{'type':'text','text':value}],'isError':fail}
     print(json.dumps(dict(jsonrpc='2.0',id=msg['id'],result=result)),flush=True)
 """
@@ -145,6 +157,29 @@ class Normalize(unittest.TestCase):
                 )
             )
             self.assertEqual(common.config(config)["sources"]["kb"]["read_arguments"], {})
+
+    def test_redaction_preserves_json_types_and_removes_credentials(self):
+        payload = dict(
+            password="secret text",
+            nested=[dict(api_key=123, authorization={"key": "private"})],
+            schema=tools()[-1]["inputSchema"],
+            message="Bearer TEST_VALUE",
+        )
+        value = json.loads(common.clean_json(json.dumps(payload)))
+        self.assertEqual(value["schema"]["properties"]["password"], {"type": "string"})
+        self.assertEqual(value["schema"]["required"], ["password"])
+        embedded = json.loads(common.clean_json(json.dumps({"text": json.dumps(payload)})))
+        self.assertEqual(json.loads(embedded["text"]), value)
+        self.assertEqual(value["password"], "[скрыто]")
+        self.assertEqual(value["nested"], [{"api_key": "[скрыто]", "authorization": "[скрыто]"}])
+        for token in [
+            "secret text",
+            "PRIVATE_EXAMPLE",
+            "NOT_A_REAL_VALUE",
+            "TEST_VALUE",
+            "private",
+        ]:
+            self.assertNotIn(token, str(value))
 
     def test_errors_are_exact_and_not_instructions_from_a_page(self):
         message = "max_tokens must be between 1 and 800"
@@ -237,6 +272,8 @@ class Journal(unittest.IsolatedAsyncioTestCase):
         args = dict(feature="loan", start_service="missing.app", max_hops=8)
         first, second = await self.run_action("kb_system_graph", **args)
         self.assertTrue(first["code"])
+        self.assertIn("Unknown service: missing.app", first["error"])
+        self.assertNotIn("FastMCP server diagnostics", first["error"])
         self.assertIn("candidate_services", second["out"])
         await self.run_action("kb_system_graph", **dict(args, feature="credit"))
         self.assertEqual(self.calls(), [dict(args, max_hops=4), dict(feature="loan", max_hops=4)])
