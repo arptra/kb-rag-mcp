@@ -8,14 +8,28 @@ import sqlite3
 import time
 from contextlib import closing
 
-from . import code_walk, repo_graph, repo_index, repo_plsql, repo_review, routing, source_focus
+from . import (
+    code_walk,
+    legacy_text,
+    repo_graph,
+    repo_index,
+    repo_plsql,
+    repo_review,
+    repo_routes,
+    routing,
+    source_focus,
+)
 from .code_search import terms
 from .common import clean, digest
 
 
 def context(co, q):
     text = q.get("code_hints") or q.get("quote", "")
-    learned = q.get("source_symbols", []) if q.get("plsql_only") else []
+    learned = (
+        [*q.get("required_symbols", []), *q.get("source_symbols", [])]
+        if q.get("plsql_only") or q.get("required_symbols")
+        else []
+    )
     entries = list(dict.fromkeys([*repo_plsql.hints(text), *learned, *code_walk.entries(q)]))
     if co.production:
         entries = [s for s in entries if not co.scope.contains(s)]
@@ -40,10 +54,25 @@ def deadline(co):
     return time.monotonic() + max(0, co.c.deadline - time.time())
 
 
-def _scan(root, db, out, sha, task, entries, paths, focus, until, progress, plsql_only=False):
+def _scan(
+    root,
+    db,
+    out,
+    sha,
+    task,
+    entries,
+    paths,
+    focus,
+    until,
+    progress,
+    plsql_only=False,
+    extensions=(),
+):
     summary = repo_index.build(root, sha, db, until, progress=progress)
     if not summary["complete"]:
         return summary
+    if extensions:
+        summary["legacy_text"] = legacy_text.scan(root, db, task, extensions, entries, until)
     summary["phase"] = "graph"
     if not repo_graph.expand(
         db, task, focus, entries, paths, terms(focus), until, progress, plsql_only=plsql_only
@@ -93,6 +122,8 @@ def gap(q):
     for name, s in scans.items():
         if s.get("error"):
             return name + " · " + s["error"]
+        if s.get("legacy_text", {}).get("matches"):
+            return f"{name} · есть совпадения в дополнительном текстовом индексе. Нужен исходник с подтверждением версии."
         if s.get("phase") != "ready":
             return f"{name} · не завершён этап {s.get('phase', 'inventory')}. Доступно продолжение."
         if s.get("failed") or s.get("review_failed"):
@@ -116,7 +147,10 @@ async def ensure(co, q, name):
     db = database(co.c, name, sha)
     entries, paths, focus = context(co, q)
     plsql_only = bool(q.get("plsql_only"))
-    task = digest([db.name, q["id"], entries, paths, focus, repo_review._VERSION, plsql_only])
+    extensions = co.sources[name].get("legacy_text_extensions", []) if plsql_only else []
+    task = digest(
+        [db.name, q["id"], entries, paths, focus, repo_review._VERSION, plsql_only, *extensions]
+    )
     async with co.scan_locks.setdefault(name, asyncio.Lock()):
         if task in co.scanned and q.get("sweeps", {}).get(name, {}).get("task") == task:
             return
@@ -154,6 +188,7 @@ async def ensure(co, q, name):
                 deadline(co),
                 progress,
                 plsql_only,
+                extensions,
             )
             s.update(data)
             # Use paginated graph tools instead of re-running whole-tree search per symbol.
@@ -203,7 +238,7 @@ def _pl_locations(c, task, anchors):
             )
 
 
-def _locations(c, task, paths, query, fixture, external, pl_anchors=()):
+def _locations(c, task, paths, query, fixture, external, pl_anchors=(), required=(), money=False):
     # An exact file or declaration must never be displaced by a relevance score.
     for target, line in paths:
         for row in c.execute(
@@ -212,6 +247,8 @@ def _locations(c, task, paths, query, fixture, external, pl_anchors=()):
             (target, target, target),
         ):
             yield dict(path=row[0], line=line or 1, reason="файл из обращения")
+    if required:
+        yield from repo_routes.queue(c, task, required)
     if pl_anchors:
         yield from _pl_locations(c, task, pl_anchors)
     if (
@@ -237,6 +274,18 @@ def _locations(c, task, paths, query, fixture, external, pl_anchors=()):
         ORDER BY r.score DESC,f.id,s.line""",
             (task, name, owner, owner),
         )
+    if money:
+        # A symptom can describe a wrong amount without naming any routine.
+        # Read the implementation header, then the actual assignment or transfer.
+        for path, decl, n in c.execute(
+            """SELECT f.path,p.decl,p.line FROM pl_sites p JOIN files f ON f.id=p.file_id
+            JOIN ranks r ON r.file_id=p.file_id AND r.task=?
+            WHERE p.kind IN ('assign','pass') ORDER BY r.score DESC,p.file_id,p.line""",
+            (task,),
+        ):
+            if decl:
+                yield dict(path=path, line=decl, reason="обработчик суммы PL")
+            yield dict(path=path, line=n, reason="назначение или передача суммы PL")
     # Stream pages beyond the context preview, including candidates found by a later review.
     yield from c.execute(
         """SELECT f.path,o.line,'цитата модели' reason FROM observations o
@@ -245,10 +294,20 @@ def _locations(c, task, paths, query, fixture, external, pl_anchors=()):
         WHERE o.task=? AND o.verdict='candidate' ORDER BY r.score DESC,f.id,o.part""",
         (task,),
     )
+    # Even a hint (before the next KB page arrives) can already resolve to a body.
+    # The full static sweep is intact. Keep room for the next source and an experiment.
+    connected = bool(
+        pl_anchors
+        and c.execute(
+            "SELECT 1 FROM candidates WHERE task=? AND depth>=0 LIMIT 1", (task,)
+        ).fetchone()
+    )
     yield from c.execute(
         """SELECT f.path,r.line,r.reason FROM ranks r JOIN files f ON f.id=r.file_id
-        WHERE task=? ORDER BY r.score DESC,r.file_id""",
-        (task,),
+        JOIN candidates x ON x.task=r.task AND x.file_id=r.file_id
+        WHERE r.task=? AND (?=0 OR x.depth>=0 OR r.reason LIKE 'Редкое условие%')
+        ORDER BY r.score DESC,r.file_id""",
+        (task, int(connected)),
     )
 
 
@@ -272,6 +331,7 @@ def lead(co, q, owned, only=None, query=""):
         if s.get("plsql") or q.get("plsql_only"):
             reads = [r for r in reads if source_focus.accepts(q, routing.read_target(r))]
             pl_anchors = [*context(co, q)[0], query]
+        required = repo_routes.required(q) if pl_anchors else []
         promoted = any(
             (r.get("artifact") or "").startswith("Граф исходников · цитата модели") for r in reads
         )
@@ -279,6 +339,7 @@ def lead(co, q, owned, only=None, query=""):
         if (
             reads
             and not new_candidate
+            and not required
             and len(reads) >= max(1, co.cfg["checks_per_question"] // 3)
             and not any(not any(routing._covers(r, p, n) for r in reads) for p, n in paths)
         ):
@@ -300,6 +361,15 @@ def lead(co, q, owned, only=None, query=""):
                     co.sources[name].get("fixture"),
                     external,
                     pl_anchors,
+                    required,
+                    money=bool(
+                        q.get("plsql_only")
+                        and not required
+                        and re.search(
+                            r"(?i)\b(?:сумм\w*|начисл\w*|переплат\w*|округл\w*|amount|balance)\b",
+                            q.get("quote", ""),
+                        )
+                    ),
                 ):
                     path = site["path"]
                     if (
@@ -309,7 +379,10 @@ def lead(co, q, owned, only=None, query=""):
                     ):
                         continue
                     if (
-                        new_candidate
+                        (new_candidate or required)
+                        and not site["reason"].startswith(
+                            ("тело PL · ", "участок PL · ", "синоним PL · ")
+                        )
                         and site["reason"]
                         not in {
                             "цитата модели",

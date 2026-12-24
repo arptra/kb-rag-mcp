@@ -393,6 +393,10 @@ def summary(state):
     from .progress import RUNNING, brief
 
     lines = [f"Дело {state['case']} · {state['state']}", *(state.get("warnings") or [])]
+    if state.get("investigation_status"):
+        from .case_work import RESULTS
+
+        lines.append("Итог расследования · " + RESULTS[state["investigation_status"]])
     if state["state"] == "готово" and any(
         q.get("status") == "частичный" for q in state["questions"]
     ):
@@ -441,6 +445,13 @@ def summary(state):
                 )
         if q.get("stop"):
             lines.append(brief(q["stop"], 300))
+        if q.get("work_queue"):
+            unresolved = sum(
+                w["state"] in ("pending", "blocked", "running") and w["kind"] != "diagnostic"
+                for w in q["work_queue"]
+            )
+            lines.append(f"Открытых обязательных проверок · {unresolved}")
+            lines.extend(brief(g, 240) for g in q.get("document_gaps", [])[:2])
         if q.get("reason"):
             lines.append(brief(q["reason"], 450))
         if q.get("flow"):

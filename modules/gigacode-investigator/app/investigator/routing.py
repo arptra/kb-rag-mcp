@@ -1054,7 +1054,7 @@ def _request(q):
     prompt = q.get("code_hints") or ""
     quote = q.get("quote", "")
     text = prompt if quote in prompt else prompt + "\n" + quote
-    return "\n".join([text, *q.get("source_symbols", [])])
+    return "\n".join([text, *q.get("required_symbols", []), *q.get("source_symbols", [])])
 
 
 def _aliases(name, src, catalog):
@@ -1152,6 +1152,8 @@ def next_step(catalog, sources, evidence, q, initial, *, fallback, permitted=Non
     reads = [e for e in owned if read_target(e) and source_focus.accepts(q, read_target(e))]
     text = _request(q)
     services, repos, methods, paths = _targets(text)
+    if q.get("plsql_only"):
+        methods = list(dict.fromkeys([*q.get("required_symbols", []), *methods]))
     paths = [p for p in paths if source_focus.accepts(q, p[0])]
     bindings = _repo_paths(text, repos, paths)
     bitbucket = bool(re.search(r"\b(?:bitbucket|битбакет)", text, re.I))

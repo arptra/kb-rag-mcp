@@ -16,6 +16,8 @@ from .common import clean
 from .routing import CODE, code_path
 
 CATALOG = {
+    "excluded": "Пропущенные файлы и причины. term — причина, например unsupported.",
+    "pl_sites": "Строки условий, присвоений, вызовов, ошибок PL+. term — пакет.метод или имя.",
     "symbols": "Точное имя. Для PL+ и PL/SQL допустимо Пакет.Процедура без учёта регистра.",
     "callers": "Имя или PL-пакет.метод. owner и scope показывают, откуда его вызывают.",
     "callees": "Какие методы вызывает указанный метод. term — метод или Класс.метод.",
@@ -158,6 +160,25 @@ def _path(conn, task, term, offset):
 
 
 def _sql(conn, task, tool, term, offset, result):
+    if tool == "excluded":
+        return conn.execute(
+            """SELECT CASE WHEN reason IN ('sensitive','hidden','unsafe_path')
+               THEN '…' ELSE path END AS path,state,reason FROM files
+               WHERE state IN ('failed','excluded') AND (?='' OR reason=?)
+               ORDER BY id LIMIT -1 OFFSET ?""",
+            (term, term, offset),
+        )
+    if tool == "pl_sites":
+        key = repo_plsql.lookup(term)
+        if term and not key:
+            raise _RequestError("Нужно имя процедуры или пакета и процедуры")
+        return conn.execute(
+            """SELECT f.path,p.symbol,p.decl,p.line,p.kind,p.target
+            FROM pl_sites p JOIN files f ON f.id=p.file_id
+            WHERE f.state='indexed' AND (?='' OR p.symbol=? OR substr(p.symbol,-length(?)-1)='.'||?)
+            ORDER BY p.file_id,p.decl,p.line LIMIT -1 OFFSET ?""",
+            (key, key, key, key, offset),
+        )
     if tool == "modules":
         return conn.execute(
             """SELECT module,count(*) files,sum(lines) lines,

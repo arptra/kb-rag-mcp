@@ -534,7 +534,11 @@ def probe(s, timeout=5):
             r = mcp(s, "", timeout, probe=True)
             if not r["code"] and "tools" in r:
                 return bool(r["tools"]), "Инструменты: " + (
-                    ", ".join(r["tools"]) or "доступных инструментов чтения нет"
+                    ", ".join(
+                        t + "(" + ", ".join(s.get("schema", {}).get("required", [])) + ")"
+                        for t, s in r["tools"].items()
+                    )
+                    or "доступных инструментов чтения нет"
                 )
         else:
             r = remote(s, "investigate-doctor", timeout)

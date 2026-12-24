@@ -466,6 +466,9 @@ def doctor(cfg, smoke, key, home=CASE_HOME):
     print(
         f"Проверки на вопрос · {cfg.get('checks_per_question', 48)} ({cfg.get('_check_origin', 'профиль')}) · раунды {cfg.get('rounds', 18)} · время дела {cfg.get('case_seconds', 2400)} с"
     )
+    print(
+        f"Приёмка PL+ v2 · очередь по квитанциям · вызовов на дело {cfg.get('case_calls', 4096)} · вход CLI до {cfg.get('case_input_bytes', 134217728)} байт"
+    )
     info = cli_info(cfg)
     print("CLI:", dump(info))
     _solver_status(cfg)
@@ -522,6 +525,9 @@ def new_revision(c, revised, cfg, restored=None):
     try:
         c.db.execute("DELETE FROM questions")
         c.put("epoch", epoch + 1)
+        c.put("resource_stop", "")
+        c.put("inventory", {})
+        c.put("resources", {})
         c.put("config", {"active_experiments": True, **cfg})
         if restored:
             c.put("cli_version", restored["version"] or "неизвестна")
@@ -555,9 +561,14 @@ def extend_budget(c):
     cfg = c.get("config")
     # Keep the same caps as common.config. The deadline gives one fresh time window.
     caps = {"rounds": 40, "checks_per_question": 100}
+    if c.get("resource_stop") == "calls" and "case_calls" in cfg:
+        caps["case_calls"] = 50000
+    if c.get("resource_stop") == "tokens" and "case_input_bytes" in cfg:
+        caps["case_input_bytes"] = 1073741824
     base = {name: cfg[name] for name in caps}
     limits = {name: min(2 * base[name], maximum) for name, maximum in caps.items()}
     stops = {"Исчерпано время дела", "Исчерпан лимит проверок", "Исчерпан лимит раундов"}
+    stops.update({"Исчерпан общий лимит вызовов", "Исчерпан бюджет входа модели"})
     pending = [q for q in c.questions() if q["status"] == "частичный" and q.get("stop") in stops]
     if not pending:
         print("Нет частичных вопросов с исчерпанным лимитом времени, проверок или раундов.")
@@ -585,6 +596,7 @@ def extend_budget(c):
             c.save(q)
         c.put("budget_extension", {"epoch": epoch, "base": base, "reasons": reasons})
         c.put("config", {**cfg, **limits})
+        c.put("resource_stop", "")
         c.put("deadline", time.time() + cfg["case_seconds"])
         c.put("status", "запускается")
         c.db.execute("COMMIT")

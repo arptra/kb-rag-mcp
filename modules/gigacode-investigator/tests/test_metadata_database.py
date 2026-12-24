@@ -120,3 +120,100 @@ class DatabaseMetadata(unittest.IsolatedAsyncioTestCase):
         self.co.sources["store"]["auto_reads"] = False
         self.assertFalse(await metadata.collect(self.co, self.q))
         self.assertFalse(self.co.calls)
+
+    async def test_identical_fk_name_can_target_different_tables_in_order(self):
+        for target in ("loan", "loan_archive"):
+            co = Coordinator()
+            co.answers["list_tables"] = {"tables": ["credit.loan_payment"]}
+            co.answers["get_foreign_keys"] = {
+                "foreignKeys": [
+                    dict(
+                        constraint_name="payment_fk",
+                        constraint_type="FOREIGN KEY",
+                        table_schema="credit",
+                        table_name="loan_payment",
+                        column_name=col,
+                        ordinal_position=pos,
+                        referenced_table_schema="master",
+                        referenced_table_name=target,
+                        referenced_column_name=other,
+                    )
+                    for col, other, pos in [("loan_id", "id", 2), ("tenant", "entity", 1)]
+                ]
+            }
+            q = dict(self.q)
+            await metadata.collect(co, q)
+            row = q["metadata_reads"][-1]
+            self.assertTrue(row.get("foreign_keys"))
+            (fk,) = row["foreign_keys"]
+            self.assertEqual(
+                (fk["source"], fk["target"]), ("credit.loan_payment", "master." + target)
+            )
+            self.assertEqual(fk["columns"], ["tenant", "loan_id"])
+            self.assertEqual(fk["target_columns"], ["entity", "id"])
+            self.assertEqual(fk["receipt"], row["id"])
+            self.assertIn("master." + target, " ".join(metadata.narrative(q)))
+
+    async def test_missing_target_must_not_assert_a_link(self):
+        co = Coordinator()
+        co.answers["get_foreign_keys"] = {
+            "foreignKeys": [dict(constraint_name="payment_fk", column_name="loan_id")]
+        }
+        await metadata.collect(co, self.q)
+        row = self.q["metadata_reads"][-1]
+        self.assertFalse(row.get("foreign_keys"))
+        self.assertTrue(row.get("visibility"))
+
+    async def test_inventory_cannot_distinguish_fks_or_assert_absence(self):
+        from unittest.mock import AsyncMock
+
+        from investigator import stand
+
+        inventory = [
+            dict(
+                table_schema="credit",
+                table_name="loan_payment",
+                column_name="loan_id",
+                constraint_name="payment_fk",
+            )
+        ]
+        self.assertNotIn("referenced", stand.CATALOG_SQL.lower())
+        self.assertIn("LIMIT 200", stand.CATALOG_SQL)
+        co = Coordinator()
+        job = dict(action="call", tool="execute_sql", arguments=dict(sql=stand.CATALOG_SQL))
+        co.structural_sql = {"store": (None, job)}
+        co.permitted = lambda name, action: action == job
+        co.action = AsyncMock(return_value=dict(id="E1", code=0, out=str(inventory)))
+        await metadata.fallback(co, self.q)
+        (row,) = self.q["metadata_reads"]
+        self.assertEqual(row["limit"], 200)
+        self.assertFalse(row["foreign_keys"])
+        self.assertIn("SELECT", row["visibility"])
+        self.assertIn("200", str(metadata.narrative(self.q)))
+
+    async def test_incomplete_fk_order_or_scope_is_not_a_link(self):
+        row = dict(
+            constraint_name="payment_fk",
+            constraint_type="FOREIGN KEY",
+            table_schema="credit",
+            table_name="loan_payment",
+            column_name="loan_id",
+            ordinal_position=1,
+            referenced_table_schema="master",
+            referenced_table_name="loan",
+            referenced_column_name="id",
+        )
+        for payload in (
+            {"foreign_keys": [row], "truncated": True},
+            {"foreign_keys": [dict(row, table_name="wrong_table")]},
+            {"foreign_keys": [dict(row, ordinal_position=2)]},
+            {"foreign_keys": [row, dict(row, referenced_table_name="archive", ordinal_position=2)]},
+            {"foreign_keys": [dict(row, constraint_type="UNIQUE")]},
+        ):
+            with self.subTest(payload=payload):
+                co = Coordinator()
+                co.answers["list_tables"] = {"tables": ["credit.loan_payment"]}
+                co.answers["get_foreign_keys"] = payload
+                q = dict(self.q)
+                await metadata.collect(co, q)
+                self.assertFalse(q["metadata_reads"][-1]["foreign_keys"])

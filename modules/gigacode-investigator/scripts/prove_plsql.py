@@ -66,6 +66,8 @@ def main():
         case.assertEqual(scan["reviewed"], 5002)
         case.assertTrue({"routine.plp", "logic.pkb"} <= set(case.paths))
         case.assertFalse(any(p.endswith(".java") for p in case.paths))
+        # Static review covers every supported PL file. No evidence slots spent on unrelated archives.
+        case.assertEqual(set(case.paths), {"routine.plp", "logic.pkb"})
         for symbol in ("PKG_SAMPLE.Calc_Balance", "ASSIGN_BALANCE_TEST"):
             case.assertTrue(result["declarations"][symbol])
         case.assertEqual(q["flow"]["records"], 2)

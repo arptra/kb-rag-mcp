@@ -13,7 +13,7 @@ from .roles import INSTRUCTIONS, PREVIOUS_INSTRUCTIONS
 from .sources import execute, response
 
 
-def model(cli, role, payload, timeout, legacy=False, previous=False):
+def model_input(role, payload, legacy=False, previous=False):
     instructions = (
         {
             "split": prompts.SPLIT,
@@ -80,6 +80,11 @@ def model(cli, role, payload, timeout, legacy=False, previous=False):
         + "\nJSON вход:\n"
         + dump(payload).replace("@", "\\u0040")
     )
+    return prompt
+
+
+def model(cli, role, payload, timeout, legacy=False, previous=False):
+    prompt = model_input(role, payload, legacy, previous)
     with tempfile.TemporaryDirectory(prefix="investigate-cli-") as cwd:
         # Leave the worker enough time to classify a CLI login timeout and publish
         # its receipt before SIGALRM. The overall timeout still belongs to the case.

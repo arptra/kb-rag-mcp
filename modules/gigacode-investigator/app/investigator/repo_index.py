@@ -19,7 +19,7 @@ from .attachments import _PRIVATE, _SECRET
 from .routing import CODE
 from .sources import MAX_FILE, SKIP
 
-_VERSION = "3"
+_VERSION = "4"
 _OID = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 _EXT = CODE | {".xml", ".kts", ".properties", ".yml", ".yaml", ".json", ".gradle"}
 _PRIVATE_FIELD = re.compile(
@@ -53,6 +53,11 @@ CREATE INDEX IF NOT EXISTS pl_short ON pl_symbols(short);
 CREATE INDEX IF NOT EXISTS pl_target ON pl_symbols(target);
 CREATE INDEX IF NOT EXISTS pl_caller ON pl_symbols(caller);
 CREATE INDEX IF NOT EXISTS pl_scope ON pl_symbols(scope);
+CREATE TABLE IF NOT EXISTS pl_sites(file_id INTEGER, decl INTEGER, symbol TEXT,
+    line INTEGER, kind TEXT, target TEXT);
+CREATE INDEX IF NOT EXISTS pl_decl ON pl_sites(file_id,decl,line);
+CREATE INDEX IF NOT EXISTS pl_alias ON pl_sites(symbol) WHERE kind='alias';
+CREATE INDEX IF NOT EXISTS pl_call ON pl_sites(target) WHERE kind='call';
 """
 
 
@@ -443,6 +448,20 @@ def _analyze(db, file_id, path, data, reason, until, extract):
                         )
 
                 db.executemany("INSERT INTO pl_symbols VALUES (?,?,?,?,?)", aliases())
+
+                def sites():
+                    for i, (symbol, decl, fact) in enumerate(repo_plsql.sites(path, text)):
+                        if i % 64 == 0:
+                            _check(until)
+                        # No source text, values or untrusted SQL persist in the index.
+                        target = (
+                            fact.get("target", "").upper()
+                            if fact["kind"] in {"call", "alias"}
+                            else ""
+                        )
+                        yield file_id, decl, symbol, fact["line"], fact["kind"], target
+
+                db.executemany("INSERT INTO pl_sites VALUES (?,?,?,?,?,?)", sites())
             _check(until)
         except Exception as exc:
             db.execute("ROLLBACK TO one_file")

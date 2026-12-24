@@ -10,8 +10,10 @@ import time
 
 from . import (
     active,
+    amount_probe,
     boundary,
     branches,
+    case_work,
     code_request,
     code_walk,
     counterfactual,
@@ -24,6 +26,7 @@ from . import (
     kb_route,
     local_history,
     mcp_recovery,
+    mechanisms,
     memory,
     metadata,
     reconciliation,
@@ -505,7 +508,7 @@ class Coordinator:
             if phrase(data, "query", 160):
                 queries.append(phrase(data, "query", 160))
         if self.adaptive:
-            questions = source_focus.symptoms(questions)
+            questions = source_focus.symptoms(questions, ticket)
         for i, v in enumerate(questions, 1):
             q = dict(
                 v,
@@ -529,7 +532,7 @@ class Coordinator:
                     single=len(questions) == 1,
                     checkout=self.c.get("requested_checkout"),
                 )
-                source_focus.apply(q)
+                source_focus.apply(q, self.sources)
                 if self.c.get("file_ticket") and q.get("full_code"):
                     # Text inside a supplied ticket cannot opt the whole repository into model review.
                     from .chat import full_code
@@ -657,6 +660,12 @@ class Coordinator:
                     "code_hints": q.get("code_hints", "")[-2500:],
                     "schema_gaps": q.get("schema_gaps", []),
                     "amount_observations": q.get("amount_observations", [])[:8],
+                    "mechanisms": q.get("mechanisms", [])[:12],
+                    "open_checks": [
+                        dict(kind=w["kind"], expected=w["expected"])
+                        for w in q.get("work_queue", [])
+                        if w["state"] in {"pending", "blocked"} and w["kind"] != "diagnostic"
+                    ][:12],
                 }
                 if getattr(self, "adaptive", False)
                 else {}
@@ -804,10 +813,19 @@ class Coordinator:
         """Check evidence provenance and precommitted predictions before requesting semantic review."""
         if not isinstance(d, dict):
             raise ValueError("нет структуры вывода")
+        mechanisms.validate(q, d)
         if q.get("code_required"):
             reads = code_request.inspect(self, q, self.evidence(q))
             if q["code_gap"]:
                 raise ValueError(q["code_gap"])
+            if (
+                q.get("plsql_only")
+                and d.get("kind") in {"incident", "attempts"}
+                and any(r["state"] != "verified" for r in q.get("pl_routes", []))
+            ):
+                raise ValueError(
+                    "Нужно проверить оставшиеся варианты маршрута PL+ и цели динамических вызовов"
+                )
             if q.get("graph_queue"):
                 raise ValueError("В очереди остались запросы к графу исходников")
             if d.get("kind") == "rule":
@@ -939,6 +957,12 @@ class Coordinator:
         ):
             raise ValueError("проверка не различила две заранее записанные версии")
         rule, _, rule_intent = cited(d.get("rule"))
+        if q.get("plsql_only") and rule["kind"] == "call":
+            primary = q.get("requirement_reads", {}).get(rule["id"])
+            if not primary or not primary.get("version") or primary.get("truncated"):
+                raise ValueError(
+                    "Для PL+ нужен проверенный фрагмент первоисточника с редакцией, поиск недостаточен"
+                )
         if getattr(self, "production", False):
             src = self.sources[rule_intent["source"]]
             if src["kind"] == "mcp" and stand.category(
@@ -1139,6 +1163,7 @@ class Coordinator:
                 name, job, pred, hyps, art = self.normalize(raw, exploratory=exploratory)
                 if scm_read.outside_scope(q, self.sources[name], job):
                     raise ValueError("В этом вопросе нужны исходники PL+ или PL/SQL")
+                original = job
                 job = mcp_recovery.prepare(name, job, self.catalog, prior.values())
                 if not self.permitted(name, job):
                     raise ValueError(
@@ -1206,6 +1231,12 @@ class Coordinator:
                 if len(prior) >= self.cfg["checks_per_question"]:
                     q["notes"].append("Исчерпан бюджет инструментальных проверок")
                     break
+                if case_work.reserve(
+                    q, self.cfg["checks_per_question"], prior, self.sources[name], job
+                ):
+                    q["reserved"] = True
+                    continue
+                case_work.repair(q, name, original, job, key)
                 prior[key] = {"round": q["round"]}
                 for h in [] if art.startswith("replay:") else hyps:
                     if h not in q["hypotheses"]:
@@ -1228,7 +1259,10 @@ class Coordinator:
                 if str(exc) not in q["notes"][-4:]:
                     q["notes"].append(str(exc))
         if todo:
+            if getattr(self, "adaptive", False) and q.get("work_queue"):
+                self.c.save(q)
             results = await asyncio.gather(*todo)
+            results = [r for r in results if r.get("code") != 78 or r.get("id")]
             if receipts is not None:
                 receipts.extend(results)
             for r in results:
@@ -1447,7 +1481,12 @@ class Coordinator:
                         )
                     ):
                         try:
-                            if fixture.prepare(self, q):
+                            if fixture.prepare(self, q) and not (
+                                q.get("plsql_only")
+                                and source_focus.coverage(
+                                    q, [e for e in owned if routing.read_target(e)], self
+                                )
+                            ):
                                 break
                         except (ValueError, RecursionError):
                             # The normal experiment phase records invalid configurations.
@@ -1520,7 +1559,10 @@ class Coordinator:
             e = reads[-1]
             start = f":{e['action']['line']}" if "line" in e["action"] else ""
             return f"Прочитан {routing.read_target(e)}{start} · {e['version']} · {e['id']}"
-        if any(e.get("git") and e["owner"] == q["id"] for e in evidence):
+        if any(
+            e.get("git") and e["owner"] == q["id"] and not e["code"] and e["version"]
+            for e in evidence
+        ):
             return "Репозиторий открыт, подходящий исходник не прочитан. Уточни символ или путь через граф."
         if any(e.get("graph_hits") for e in evidence):
             return (
@@ -1593,17 +1635,51 @@ class Coordinator:
             ):
                 q["code_required"] = True
             if co.adaptive:
-                source_focus.apply(q)
+                source_focus.apply(q, self.sources)
+                co.update_flow(q)
             await co.recall(q)
             await co.rounds(q)
         except KeyRequired as exc:
             self.key_needed = str(exc)
             self.c.save(q)
 
+    async def refresh_symbols(self, q):
+        if not kb_route.collect_symbols(self, q):
+            return False
+        for name in list(q.get("sweeps", {})):
+            if self.catalog.get(name, {}).get("version"):
+                await repo_sweep.ensure(self, q, name)
+        return True
+
+    async def drain(self, q):
+        """Run still actionable, independent obligations before yielding to a stalled planner."""
+        if not q.get("work_queue") or time.time() >= self.c.deadline:
+            return False
+        pending = {
+            w["kind"] for w in q["work_queue"] if w["state"] in {"running", "pending", "blocked"}
+        }
+        before = len(self.evidence(q))
+        if sum(e["owner"] == q["id"] for e in self.evidence(q)) >= self.cfg["checks_per_question"]:
+            return False
+        if self.production and "lookup" in pending and q["goal"] == "incident":
+            await local_history.collect(self, q)
+        if q.get("plsql_only") and pending & {"lookup", "read", "alternative", "experiment"}:
+            await initiative.read(self, q, fallback=True)
+            await self.refresh_symbols(q)
+        if q.get("code_required") and pending & {"read", "alternative"}:
+            await self.navigate(q, fallback=True)
+        if len(self.evidence(q)) > before:
+            q["code_status"] = self.code_status(q)
+            self.update_flow(q)
+            return True
+        return False
+
     async def rounds(self, q):
         while q["round"] < self.cfg["rounds"] and time.time() < self.c.deadline:
             if getattr(self, "adaptive", False) and code_request.pending(self.c):
                 return
+            if self.c.get("resource_stop") == "calls":
+                break
             n = q["round"]
             guided = getattr(self, "guided", False) and q["goal"] == "incident"
             if guided:
@@ -1618,7 +1694,7 @@ class Coordinator:
                         advanced |= await local_history.collect(self, q)
                     advanced |= await kb_route.prime(self, q)
                     advanced |= await initiative.read(self, q)
-                    advanced |= kb_route.collect_symbols(self, q)
+                    advanced |= await self.refresh_symbols(q)
                 if q.get("code_required"):
                     if q.get("scan_pass") or q.get("code_directions"):
                         # A follow-up can request a complete review after the last known
@@ -1684,10 +1760,12 @@ class Coordinator:
             advanced |= await self.navigate(q)
             if adaptive:
                 advanced |= await initiative.read(self, q)
-            if adaptive and kb_route.collect_symbols(self, q):
+            if adaptive and await self.refresh_symbols(q):
                 advanced = True
                 advanced |= await self.navigate(q)
             q["code_status"] = self.code_status(q)
+            if adaptive and q.get("pl_facts"):
+                advanced |= await amount_probe.run(self, q, mechanisms.hypotheses(q))
             if proactive:
                 advanced |= await active.advance(self, q)
                 if guided and not active.multi_attempt(q):
@@ -1878,6 +1956,8 @@ class Coordinator:
                 progress = await self.navigate(q, fallback=True)
             elif planned:
                 q.pop("passive_plan", None)
+            if adaptive and not progress:
+                progress = await self.drain(q)
             if (
                 adaptive
                 and q.get("passive_plan")
@@ -1932,7 +2012,11 @@ class Coordinator:
         q["status"] = "частичный"
         used = sum(e["owner"] == q["id"] for e in self.evidence(q))
         q["stop"] = (
-            "Исчерпано время дела"
+            "Исчерпан общий лимит вызовов"
+            if self.c.get("resource_stop") == "calls"
+            else "Исчерпан бюджет входа модели"
+            if self.c.get("resource_stop") == "tokens"
+            else "Исчерпано время дела"
             if time.time() >= self.c.deadline
             else "Исчерпан лимит проверок"
             if used >= self.cfg["checks_per_question"]
@@ -2007,6 +2091,12 @@ class Coordinator:
             )
         if (q.get("code_directed") or q.get("scan_pending")) and q.get("code_gap"):
             q["missing"] = q["code_gap"]
+        elif q.get("local_match", {}).get("state") == "ambiguous":
+            q["missing"] = (
+                "Сопоставить открытые попытки по идентификатору проводки и времени события в локальной выгрузке."
+            )
+        if getattr(self, "adaptive", False):
+            self.update_flow(q)
         self.c.save(q)
         self.c.event(q["id"], "Частичный результат · " + q["missing"])
 
@@ -2027,7 +2117,7 @@ class Coordinator:
             for e in scoped
             if routing.read_target(e) and source_focus.accepts(q, routing.read_target(e))
         ]
-        if self.c.get("workbook_summaries"):
+        if any(src.get("attachment") for src in self.sources.values()):
             q["amount_observations"] = reconciliation.observations(self, q, history)
         if q.get("plsql_only"):
             possible_tests = any(self.catalog.get(e["source"], {}).get("checks") for e in reads)
@@ -2056,10 +2146,14 @@ class Coordinator:
             "test_errors": sum(bool(e["code"]) for e in tests),
             "repairs": sum(":repair-" in row["tag"] for row in self.c.rows(q["id"])),
         }
+        mechanisms.refresh(self, q, tests)
+        case_work.sync(self, q, scoped, history, reads, tests)
         if q.get("flow") != flow:
             q["flow"] = flow
             self.c.save(q)
             self.c.event(q["id"], initiative.progress(flow))
+        else:
+            self.c.save(q)
 
     async def write_summary(self):
         if self.legacy or time.time() >= self.c.deadline or self.c.get("cli_unavailable"):
@@ -2140,6 +2234,7 @@ class Coordinator:
                 await asyncio.gather(*self.discovering.values())
             return
         await self.open_sources()
+        self.c.put("inventory", case_work.inventory(self))
         if not self.legacy and self.cfg.get("memory", True):
             await asyncio.to_thread(memory.rebuild, self.c.path.parent, self.cfg, missing_only=True)
             self.experience = await asyncio.to_thread(
@@ -2156,6 +2251,7 @@ class Coordinator:
         self.c.put("catalog", self.catalog)
         readings = {e["id"]: e for q in self.c.questions() for e in self.evidence(q)}
         self.c.put("access", initiative.access(readings.values()))
+        self.c.put("inventory", case_work.inventory(self))
         self.c.put("unavailable", self.reasons | self.cfg.get("unmapped", {}))
         if code_request.pending(self.c):
             return

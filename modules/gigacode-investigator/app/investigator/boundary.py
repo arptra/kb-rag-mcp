@@ -39,6 +39,24 @@ _VALUE = re.compile(
     r"""(?ix)(?<!\w)(""" + _LABEL + r""")(?!\w)["']?\s*(?:([№:=\#])\s*)?["']?([\w@./+-]{1,180})"""
 )
 _KEY = re.compile(r"(?i)(?:" + _LABEL + "|id)")
+_PHONE = re.compile(r"(?<!\d)(?:[78][ ()\-.]*)?\(?\d{3}\)?[ -]*\d{3}[ -]*\d\d[ -]*\d\d(?!\d)")
+_PERSON = re.compile(
+    r"(?i)(?<!\w)(?:фио|full[ _]?name|клиент|за[её]мщик)\s*[:=]\s*([а-яёa-z-]+(?:[ \t]+[а-яёa-z-]+){0,2})"
+)
+_PRIVATE_FIELDS = {
+    "phone",
+    "phonenumber",
+    "email",
+    "fullname",
+    "customername",
+    "clientname",
+    "accountref",
+    "debitaccountref",
+    "creditaccountref",
+    "reversalof",
+    "originalpostingid",
+    "reversedpostingid",
+}
 _TOKEN = re.compile(r"[\w@./+-]+")
 _STRONG = re.compile(
     r"(?i)(?<!\w)(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|"
@@ -75,7 +93,10 @@ _SEARCH = {
 
 
 def _fold(text):
-    return unicodedata.normalize("NFKC", unquote_plus(str(text))).casefold()
+    value = unquote_plus(str(text))
+    if "%" in value:
+        value = unquote_plus(value)
+    return unicodedata.normalize("NFKC", value).casefold()
 
 
 def _parts(text):
@@ -143,6 +164,13 @@ class Scope:
                 prefix,
             ):
                 self.add(m.group())
+        for matched in _PHONE.findall(text):
+            digits = re.sub(r"\D", "", matched)[-10:]
+            self.ids.update({digits, "7" + digits, "8" + digits})
+        for name in _PERSON.findall(text):
+            self.add(name)
+            for part in name.split():
+                self.add(part)
         for value in _STRONG.findall(text):
             self.add(value)
 
@@ -152,6 +180,10 @@ class Scope:
         token = _fold(value).strip()
         if token:
             self.ids.add(token)
+            if any(c.isdigit() for c in token):
+                compact = re.sub(r"[^a-zа-яё0-9]", "", token)
+                if len(compact) >= 4:
+                    self.ids.add(compact)
             self.ids.update(x for x in _parts(token) if len(x) >= 5 and any(c.isdigit() for c in x))
 
     def _attachment(self, source):
@@ -166,11 +198,18 @@ class Scope:
                 if isinstance(record, dict):
                     for key, value in record.items():
                         if (
-                            field(key) in _KEYS
+                            field(key) in _KEYS | _PRIVATE_FIELDS
                             or _KEY.fullmatch(str(key))
                             or str(key).lower().endswith(("_id", "uuid"))
                         ):
                             self.add(value)
+                            if field(key) in {
+                                "fullname",
+                                "customername",
+                                "clientname",
+                            } and isinstance(value, str):
+                                for part in value.split():
+                                    self.add(part)
         except (ValueError, OSError, csv.Error, RecursionError):
             # local_history.lookup will issue a receipt for unreadable snapshots.
             return
@@ -181,10 +220,14 @@ class Scope:
         if isinstance(obj, (tuple, list)):
             return any(self.contains(v) for v in obj)
         text = _fold(obj)
+        if any(re.sub(r"\D", "", phone)[-10:] in self.ids for phone in _PHONE.findall(text)):
+            return True
         if text in self.ids:
             return True
         for match in _TOKEN.findall(text):
             token = match.strip("./+-")
+            if any(c.isdigit() for c in token) and re.sub(r"[^a-zа-яё0-9]", "", token) in self.ids:
+                return True
             if token in self.ids or any(
                 piece in self.ids and len(piece) >= 4 for piece in _parts(token)
             ):

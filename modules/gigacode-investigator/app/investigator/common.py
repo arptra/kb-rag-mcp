@@ -333,6 +333,12 @@ def config(path=None, repo=None):
                 or len(s["contour"]) > 120
             ):
                 raise ValueError(f"{name}: укажите короткое имя контура")
+            if "legacy_text_extensions" in s:
+                from .legacy_text import SAFE_SUFFIX
+
+                exts = s["legacy_text_extensions"]
+                if not strings(exts) or any(not SAFE_SUFFIX.fullmatch(x) for x in exts):
+                    raise ValueError("legacy_text_extensions требует список расширений вида .plx")
             url = s["url"]
             if "://" not in url and not re.match(r"[^/]+@[^:]+:", url):
                 s["url"] = str((path.parent / Path(url).expanduser()).resolve())
@@ -368,6 +374,8 @@ def config(path=None, repo=None):
         ("clone_timeout", cfg.get("timeout", 900), 86400),
         ("timeout", 90, 3600),
         ("case_seconds", 2400, 86400),
+        ("case_calls", 4096, 50000),
+        ("case_input_bytes", 134217728, 1073741824),
         ("checks_per_question", 48, 100),
     ):
         v = cfg.setdefault(k, default)

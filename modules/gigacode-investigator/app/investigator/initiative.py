@@ -186,14 +186,11 @@ def candidates(co, q, *, fallback):
         if e["owner"] == "*" and not single:
             continue
         if (
-            len(e["out"]) == 1800
+            len(e["out"]) in {1800, 12000}
             and e["action"]["action"] in {"search", "call"}
             and co.sources[e["source"]]["kind"] == "mcp"
         ):
-            # Read the full local receipt. The model window often cuts a JSON list in half.
-            row = next((r for r in co.c.rows(q["id"]) if r["id"] == e["id"]), None)
-            if row:
-                e = dict(e, out=co.c.receipt(row)["out"])
+            e = kb_route.full_receipt(co, q, e)
         specific.append(e)
     issues = set(re.findall(r"(?<![\w-])[A-Z][A-Z0-9_]{1,14}-[1-9]\d{0,10}(?![\w-])", text))
     used = defaultdict(list)

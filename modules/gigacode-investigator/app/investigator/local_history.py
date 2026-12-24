@@ -115,12 +115,29 @@ def _parse(text, ext):
         raise ValueError
 
 
+_ACCOUNTS = {
+    "account": "accountRef",
+    "accountid": "accountRef",
+    "accountnumber": "accountRef",
+    "debitaccount": "debitAccountRef",
+    "creditaccount": "creditAccountRef",
+}
+
+
 def _normalize(raw):
     """Preserve scalar facts on this row only. Never flatten nested payloads."""
     row = {}
     identifiers = {}
     for name, value in raw.items():
         key = itinerary.field(name)
+        if key in _ACCOUNTS:
+            if type(value) in (str, int) and str(value).strip():
+                alias = _ACCOUNTS[key]
+                token = "acct-" + hashlib.sha256(str(value).strip().encode()).hexdigest()
+                if alias in row and row[alias] != token:
+                    raise ValueError
+                row[alias] = token
+            continue
         if not re.fullmatch(resolver._FIELD, name) or not key or _PRIVATE.search(key):
             continue
         if type(value) not in (str, int, float, bool) or len(str(value)) > 200:
@@ -142,6 +159,8 @@ def _normalize(raw):
             name = "sha" if key == "sha" else "service"
             if name in row and row[name] != value:
                 raise ValueError
+        if name in row and row[name] != value:
+            raise ValueError
         row[name] = clean(value) if isinstance(value, str) else value
     return row, identifiers
 
@@ -238,7 +257,22 @@ def lookup(source, query, timeout):
         if criteria
         else dump({"schema": {"columns": sorted(fields)[:80], "records": total}})
     )
-    return dict(response(out, version=version, command=command), record_numbers=positions)
+    result = dict(response(out, version=version, command=command), record_numbers=positions)
+    if source.get("sheet_columns"):
+        cells = []
+        for line in lines:
+            row = json.loads(line)
+            sheet, n = row["workbookSheet"], row["workbookRow"]
+            cols = source["sheet_columns"].get(str(sheet), {})
+            cells.append(
+                dict(
+                    sheet=sheet,
+                    row=n,
+                    columns={k: f"{col}{n}" for k, col in cols.items() if k in row},
+                )
+            )
+        result["workbook_cells"] = cells
+    return result
 
 
 def _anchor(q):

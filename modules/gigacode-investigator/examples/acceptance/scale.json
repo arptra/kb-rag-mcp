@@ -1,0 +1,42 @@
+{
+  "seconds": 13.59,
+  "questions": 1,
+  "git": {
+    "phase": "ready",
+    "tracked": 10007,
+    "indexed": 10007,
+    "reviewed": 5002,
+    "failed": 0,
+    "pending": 0
+  },
+  "files_read": [
+    "routine.plp",
+    "logic.pkb"
+  ],
+  "declarations": {
+    "ASSIGN_BALANCE_TEST": [
+      "Ef0ea951ff8e7"
+    ],
+    "PKG_SAMPLE.Calc_Balance": [
+      "E164192f8b095"
+    ]
+  },
+  "amounts": [
+    "Одна операция и попытка, проценты. attachment-1, лист 1, строка 2 · 327 (Ea7238e39a4ca). attachment-2, лист 1, строка 2 · 329 (E52cdf790e437). Значения различаются. Сопоставимость этапов расчёта требует проверки."
+  ],
+  "flow": {
+    "calls": 6,
+    "checks": 10,
+    "files": 2,
+    "limit": 48,
+    "origin": "по умолчанию",
+    "records": 2,
+    "repairs": 1,
+    "round": 3,
+    "round_limit": 5,
+    "test_errors": 0,
+    "tests": 0
+  },
+  "fixtures": [],
+  "status": "частичный"
+}

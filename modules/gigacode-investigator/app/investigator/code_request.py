@@ -64,6 +64,15 @@ def apply(case):
             q.pop("skip_code", None)
             for k in (
                 "sweeps",
+                "pl_routes",
+                "pl_facts",
+                "pl_declarations",
+                "pl_limits",
+                "pl_windows",
+                "mechanisms",
+                "code_reads",
+                "code_conditions",
+                "code_alternatives",
                 "scan_pending",
                 "graph_contacted",
                 "graph_pages",
@@ -98,6 +107,9 @@ def apply(case):
             q.setdefault("notes", []).append(
                 "Оператор запросил проверку исходников. Сопоставь новые точки с прежними доказательствами."
             )
+            from . import source_focus
+
+            source_focus.apply(q, case.get("config", {}).get("sources", {}))
             case.save(q)
             reopened.append(q["id"])
         if reopened:
@@ -122,7 +134,7 @@ def apply(case):
 
 def direct(q, ticket, hint, *, single, checkout):
     """The planner can split a ticket, but cannot drop a user's request to read code."""
-    from . import chat, routing
+    from . import chat, routing, source_focus
 
     text = ticket if single else q["quote"]
     if not single:
@@ -134,7 +146,11 @@ def direct(q, ticket, hint, *, single, checkout):
             and line not in text
             and not re.search(r"(?i)\b(?:Q\d+|[A-Z]+[-_]\d+|\d{6,})\b", line)
         ]
-        text = "\n".join([text, *extra])
+        text = "\n".join(
+            dict.fromkeys(
+                [text, *q.get("scope_instructions", []), *source_focus.instructions(ticket), *extra]
+            )
+        )
     hints = q["code_hints"] = (text + "\n" + hint).strip()
     if chat.describes_incident(text):
         q["goal"] = "incident"

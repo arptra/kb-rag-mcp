@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
-from investigator import common, mcp_recovery
+from investigator import common, kb_route, mcp_recovery
 from investigator.engine import Coordinator
 from investigator.store import PROMPT_REV, Case
 
@@ -87,11 +87,13 @@ for line in sys.stdin:
             if args.get('index_id')=='deny':
                 fail=True
                 value='403 Forbidden'
+        elif args.get('start_service') in ('loan', 'credit'):
+            value=json.dumps(dict(status='ready',services=[dict(role='root',index_route=dict(index_id='db-'+args['start_service']))]))
         elif 'start_service' in args:
             fail=True
             value="Error calling tool 'kb_system_graph': 'Unknown service: missing.app'"
         else:
-            value=json.dumps(dict(status='needs_service',candidate_services=[dict(id='loan',name='Loan')]))
+            value=json.dumps(dict(status='needs_service',candidate_services=[dict(id='loan',name='Loan'),dict(id='credit',name='Credit')]))
         if fail:
             print('FastMCP server diagnostics ' * 180, file=sys.stderr, flush=True)
         result={'content':[{'type':'text','text':value}],'isError':fail}
@@ -157,6 +159,22 @@ class Normalize(unittest.TestCase):
                 )
             )
             self.assertEqual(common.config(config)["sources"]["kb"]["read_arguments"], {})
+
+    def test_access_denial_is_not_retried_on_a_different_provider_or_index(self):
+        tool = "kb_get_document"
+        original = dict(
+            action="call", tool=tool, arguments=dict(index_id="first", document_id="policy")
+        )
+        prior = [dict(source="other", code=1, error="403 Forbidden", action=original)]
+        with self.assertRaisesRegex(ValueError, "запрещён"):
+            mcp_recovery.prepare(
+                "kb",
+                dict(original, arguments=dict(index_id="new", document_id="policy")),
+                self.catalog,
+                prior,
+            )
+        unrelated = dict(original, arguments=dict(document_id="allowed"))
+        self.assertEqual(mcp_recovery.prepare("kb", unrelated, self.catalog, prior), unrelated)
 
     def test_redaction_preserves_json_types_and_removes_credentials(self):
         payload = dict(
@@ -259,6 +277,7 @@ class Journal(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(first["code"], first)
         self.assertFalse(second["code"], second)
         self.assertIn(first["id"], second["intent"]["artifact"])
+        self.assertIn("max_tokens: 800 → 160", second["intent"]["artifact"])
         self.assertEqual(self.calls(), [dict(args, max_tokens=800), dict(args, max_tokens=160)])
         again = await self.run_action(**args)
         self.assertEqual([r["id"] for r in again], [second["id"]])
@@ -275,8 +294,28 @@ class Journal(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Unknown service: missing.app", first["error"])
         self.assertNotIn("FastMCP server diagnostics", first["error"])
         self.assertIn("candidate_services", second["out"])
+        self.assertIn("start_service: missing.app →", second["intent"]["artifact"])
         await self.run_action("kb_system_graph", **dict(args, feature="credit"))
         self.assertEqual(self.calls(), [dict(args, max_hops=4), dict(feature="loan", max_hops=4)])
+
+    async def test_real_graph_reply_reaches_two_authorized_indexes(self):
+        await self.run_action("kb_system_graph", feature="кредит", start_service="missing.app")
+        catalog = self.co.catalog["kb"]["tools"]
+
+        def follow():
+            return kb_route.candidates(self.co, self.q, "kb", catalog, self.co.evidence(self.q))
+
+        jobs = follow()
+        self.assertEqual({j["arguments"]["start_service"] for j in jobs}, {"loan", "credit"})
+        await self.co.checks(self.q, dict(checks=jobs), batch=2, exploratory=True)
+        self.assertEqual(len(self.calls()), 4)
+        self.assertFalse(follow())
+        indexes = {
+            r["kb_refs"]["services"][0]["index_route"]["index_id"]
+            for r in self.co.evidence(self.q)
+            if r["kb_refs"].get("services")
+        }
+        self.assertEqual(indexes, {"db-loan", "db-credit"})
 
     async def test_disappearing_live_annotation_stops_second_dispatch(self):
         schema = tools()

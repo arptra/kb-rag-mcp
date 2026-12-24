@@ -165,6 +165,7 @@ def archive(c):
     records = []
     for q in c.questions():
         steps, failures, inconclusive = [], [], []
+        receipts, unknown = [], []
         measurements = {
             r["id"]: r["supported"]
             for key in ("trials", "probes")
@@ -179,8 +180,27 @@ def archive(c):
             intent = json.loads(row["intent"])
             result = c.receipt(row)
             step = step_for(intent)
+            sha = result.get("version", "")
+            receipts.append(
+                dict(
+                    id=row["id"],
+                    step=step,
+                    sha=sha if re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha or "") else "",
+                    status="unknown"
+                    if result["code"] in (75, 124)
+                    else "error"
+                    if result["code"]
+                    else "observed"
+                    if result["out"].strip()
+                    else "empty",
+                )
+            )
+            if result["code"] in (75, 124):
+                unknown.append(step)
+                continue
             if decision and decision["evidence"] == row["id"]:
                 method = method_shape(intent)
+                method.update(version=receipts[-1]["sha"], receipt=row["id"], revalidate=True)
             predictions = intent.get("predictions", [])
             if (
                 predictions
@@ -199,11 +219,13 @@ def archive(c):
                     failures.append(step)
             elif step not in steps:
                 steps.append(step)
-        if not steps and not failures and not q.get("feedback"):
+        if not steps and not failures and not unknown and not q.get("feedback"):
             continue
         records.append(
             {
                 "method": method,
+                "unknown": unknown,
+                "receipts": receipts,
                 **({"hint": q["feedback"]} if q.get("feedback") else {}),
                 "inconclusive": inconclusive[:12],
                 "features": q.get("features") or features(q["quote"], []),
@@ -311,6 +333,9 @@ def _rank(matches):
                 "goal": goal,
                 "steps": list(steps),
                 "failed_steps": failed[:12],
+                "unknown_steps": sorted(
+                    {s for _, r in rows for s in r.get("unknown", []) if isinstance(s, str)}
+                ),
                 "inconclusive_steps": sorted(
                     {step for _, row in rows for step in row["inconclusive"]}
                 )[:12],

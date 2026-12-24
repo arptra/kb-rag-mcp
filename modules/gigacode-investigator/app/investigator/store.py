@@ -183,6 +183,47 @@ class Case:
             receipt.parent.mkdir(exist_ok=True)
             now = time.time()
             cfg = self.get("config")
+            resources = self.get("resources", {})
+            if resources.get("epoch") != self.get("epoch"):
+                resources = dict(epoch=self.get("epoch"), calls=len(self.rows()), input_bytes=0)
+            size = 0
+            if job.get("type") == "model":
+                from .worker import model_input
+
+                size = len(
+                    (
+                        model_input(
+                            job["role"], job["payload"], job.get("legacy"), job.get("previous")
+                        )
+                        + "\n"
+                    ).encode()
+                )
+            # No await between admission and persistence. This also fences simultaneous workers.
+            denied = (
+                "calls"
+                if resources["calls"] >= cfg.get("case_calls", 4096)
+                else "tokens"
+                if size and resources["input_bytes"] + size > cfg.get("case_input_bytes", 134217728)
+                else ""
+            )
+            if denied:
+                if self.get("resource_stop") != denied:
+                    self.put("resource_stop", denied)
+                    self.event(
+                        q,
+                        "Остановлен запуск · исчерпан общий бюджет "
+                        + ("вызовов" if denied == "calls" else "входа модели"),
+                    )
+                return dict(
+                    response(code=78, err="Исчерпан общий бюджет дела"),
+                    id="",
+                    intent=intent,
+                    start=now,
+                    end=now,
+                )
+            resources["calls"] += 1
+            resources["input_bytes"] += size
+            self.put("resources", resources)
             limit = cfg.get("clone_timeout", cfg["timeout"]) if kind == "clone" else cfg["timeout"]
             timeout = min(float(limit), max(0.0, self.deadline - now))
             self.db.execute(

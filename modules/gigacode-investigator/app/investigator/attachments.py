@@ -157,3 +157,16 @@ def save(case_path, cfg, snapshots, *, workbooks=None):
             # Several exports can be copies of the same upstream record.
             "origin": "operator-attachments",
         }
+        if workbooks and index in workbooks:
+            details = workbooks[index]
+            details["version"] = cfg["sources"][name]["version"]
+            cfg["sources"][name].update(
+                input_format="xlsx",
+                original_sha256=details.get("original_sha256"),
+                sheet_columns={
+                    str(sheet["sheet"]): {
+                        item["field"]: col for col, item in sheet["columns"].items()
+                    }
+                    for sheet in details.get("sheets", [])
+                },
+            )

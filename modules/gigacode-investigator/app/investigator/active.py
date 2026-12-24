@@ -801,6 +801,9 @@ async def _run(co, q, s):
             "checks", []
         ):
             raise ValueError("В выбранном репозитории нет указанной команды проверки")
+        from . import mechanisms
+
+        mechanisms.precommit(q, source, test, solution)
         s["pending"] = solution
         co.c.save(q)
         co.c.event(q["id"], f"Подобран достижимый вход · различает пар версий {solution['score']}")

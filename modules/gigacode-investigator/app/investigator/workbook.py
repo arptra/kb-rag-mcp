@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import posixpath
@@ -39,6 +40,33 @@ _HEADERS = {
     "номерплатежа": "paymentId",
     "идентификаторплатежа": "paymentId",
     "idпроводки": "postingId",
+    "идентификаторпроводки": "postingId",
+    "проводка": "postingId",
+    "типпроводки": "postingType",
+    "статуспроводки": "postingStatus",
+    "сторно": "reversed",
+    "признаксторно": "reversed",
+    "исходнаяпроводка": "originalPostingId",
+    "idисходнойпроводки": "originalPostingId",
+    "сторнируемаяпроводка": "reversalOf",
+    "idсторнируемойпроводки": "reversalOf",
+    "видсобытия": "eventType",
+    "типсобытия": "eventType",
+    "типоперации": "operationType",
+    "этап": "stage",
+    "этапрасчета": "stage",
+    "стадия": "stage",
+    "ногапроводки": "leg",
+    "нога": "leg",
+    "сторона": "side",
+    "направление": "direction",
+    "единица": "unit",
+    "единицаизмерения": "unit",
+    "единицы": "unit",
+    "счет": "account",
+    "номерсчета": "accountNumber",
+    "счетдебета": "debitAccount",
+    "счеткредита": "creditAccount",
     "номерпроводки": "postingId",
     "idтранзакции": "transactionId",
     "идентификатортранзакции": "transactionId",
@@ -56,6 +84,12 @@ _HEADERS = {
     "суммаруб": "amount",
     "суммаплатежаруб": "amount",
     "суммаврублях": "amount",
+    "суммакоп": "amount",
+    "суммавкопейках": "amount",
+    "суммаплатежакоп": "amount",
+    "датавалютирования": "valueDate",
+    "кодвалюты": "currency",
+    "валютаплатежа": "currency",
     "дата": "date",
     "датаплатежа": "paymentDate",
     "датаоперации": "operationDate",
@@ -81,6 +115,21 @@ _PERSONAL = re.compile(
 )
 _NUMBER = re.compile(r"[-+]?\d{1,36}(?:\.\d{0,24})?(?:[eE][-+]?\d{1,2})?")
 _BAD = "Нужна обычная .xlsx с заголовками, без паролей, внешних связей и макросов"
+MAX_SHEETS = 64
+
+
+class _Limit(ValueError):
+    pass
+
+
+def amount_text(value):
+    """Only valid three-digit groups may be separated by spaces."""
+    value = str(value).strip()
+    if not re.fullmatch(
+        r"[+-]?(?:\d{1,10}|\d{1,3}(?:[ \u00a0\u202f]\d{3}){1,3})(?:[,.]\d{1,4})?", value
+    ):
+        return ""
+    return re.sub(r"\s", "", value).replace(",", ".")
 
 
 def _xml(book, name):
@@ -168,19 +217,22 @@ def _cell(c, shared, styles, epoch):
     return format(number, "f")
 
 
-def _records(sheet, ordinal, shared, styles, epoch, info):
+def _records(sheet, ordinal, shared, styles, epoch, info, profile):
     from . import itinerary, local_history
 
     previous = 0
     headers = {}
+    amount_unit = ""
     for row in sheet.findall("{*}sheetData/{*}row"):
         n = int(row.get("r", previous + 1))
         if not previous < n <= 1048576:
             raise ValueError
         previous = n
         if row.get("hidden") in ("1", "true"):
+            profile["hidden_rows"] += 1
             continue
         values = {}
+        last_col = 0
         for i, c in enumerate(row.findall("{*}c")):
             ref = c.get("r")
             if ref:
@@ -188,24 +240,39 @@ def _records(sheet, ordinal, shared, styles, epoch, info):
                 if not match or int(match[2]) != n:
                     raise ValueError
                 col = match[1]
+                last_col = 0
+                for ch in col:
+                    last_col = 26 * last_col + ord(ch) - 64
             else:
-                col = str(i)
-            if col in values or i >= 512:
+                last_col += 1
+                col = ""
+                number = last_col
+                while number:
+                    number, r = divmod(number - 1, 26)
+                    col = chr(65 + r) + col
+            if last_col > 16384:
                 raise ValueError
+            if col in values or i >= 512:
+                raise _Limit("Повтор адреса или более 512 ячеек в строке .xlsx")
             if c.find("{*}f") is not None:
                 # Neither the expression nor its cached result attests to a source fact.
                 info["formulas"] += 1
+                cached = bool(c.findtext("{*}v", "").strip())
+                profile["cached" if cached else "uncached"] += 1
+                if len(profile["formula_cells"]) < 8:
+                    profile["formula_cells"].append([col + str(n), cached])
                 values[col] = ""
                 continue
             val = _cell(c, shared, styles, epoch)
             info["expanded"] += len(val)
             if info["expanded"] > 8_000_000:
-                raise ValueError
+                raise _Limit("Объём значений .xlsx превышает 8 млн символов")
             val = val.strip()
             if len(val) > 32767 or attachments._SECRET.search(val):
                 raise ValueError
             values[col] = val
         if not any(values.values()):
+            profile["empty_rows"] += 1
             continue
         if not headers:
             labels = {k: _header(v) for k, v in values.items() if v}
@@ -214,22 +281,66 @@ def _records(sheet, ordinal, shared, styles, epoch, info):
                 len(labels) == 1
                 and not any(itinerary.field(v) in itinerary._KEYS for v in labels.values())
             ):
+                profile["skipped_rows"] += 1
                 continue
             names = set()
             for col, key in labels.items():
                 name = itinerary.field(key)
-                if not name or local_history._PRIVATE.search(name):
+                if not name or (local_history._PRIVATE.search(name) and name != "accountnumber"):
+                    profile["skipped_columns"] += 1
                     continue
                 if name in names or name in local_history._SKIP | {"workbooksheet", "workbookrow"}:
                     raise ValueError
                 names.add(name)
                 headers[col] = key
+                title = values[col]
+                if key == "amount":
+                    if re.search(r"(?i)руб|₽", title):
+                        amount_unit = "ruble"
+                    elif re.search("(?i)коп", title):
+                        amount_unit = "kopeck"
+                profile["columns"][col] = dict(
+                    field=key,
+                    header=title if re.fullmatch(r"[a-zа-яёА-ЯA-Z №_.-]{1,64}", title) else key,
+                )
+            profile["header_row"] = n
             continue
         record = {key: values[col] for col, key in headers.items() if values.get(col)}
+        profile["empty_cells"] += len(headers) - len(record)
+        if amount_unit and "amount" in record:
+            record["headerUnit"] = amount_unit
+        for key, value in record.items():
+            field = itinerary.field(key)
+            if field == "amount":
+                fmt = (
+                    "не распознан"
+                    if not amount_text(value)
+                    else "запятая"
+                    if "," in value
+                    else "точка"
+                    if "." in value
+                    else "целое"
+                )
+                profile["amount_formats"][fmt] = profile["amount_formats"].get(fmt, 0) + 1
+            if field.endswith("date") or field == "timestamp":
+                fmt = (
+                    "не распознан"
+                    if not _date(value)
+                    else "ISO"
+                    if "-" in value[:10]
+                    else "ДД.ММ.ГГГГ"
+                    if "." in value[:10]
+                    else "ДД/ММ/ГГГГ"
+                )
+                profile["date_formats"][fmt] = profile["date_formats"].get(fmt, 0) + 1
         if record:
             fields, _ = local_history._normalize(record)
             if fields:
+                profile["records"] += 1
+                profile["ignored_values"] += max(0, len(record) - len(fields))
                 yield dict(fields, workbookSheet=ordinal, workbookRow=n)
+                continue
+        profile["skipped_rows"] += 1
 
 
 def _read(book, info):
@@ -237,15 +348,15 @@ def _read(book, info):
     names = {z.filename for z in items}
     if (
         len(items) > 256
-        or len(names) != len(items)
         or sum(z.file_size for z in items) > 16_000_000
-        or any(
-            z.file_size > 8_000_000
-            or z.flag_bits & 1
-            or z.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
-            or re.search(r"(?i)(?:^/|\\|(?:^|/)\.\./|\.bin$|externalLinks/|vbaProject)", z.filename)
-            for z in items
-        )
+        or any(z.file_size > 8_000_000 for z in items)
+    ):
+        raise _Limit("Лимит .xlsx — 256 частей, 8 МБ на часть и 16 МБ после распаковки")
+    if len(names) != len(items) or any(
+        z.flag_bits & 1
+        or z.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+        or re.search(r"(?i)(?:^/|\\|(?:^|/)\.\./|\.bin$|externalLinks/|vbaProject)", z.filename)
+        for z in items
     ):
         raise ValueError
     workbook = _xml(book, "xl/workbook.xml")
@@ -269,14 +380,52 @@ def _read(book, info):
     styles = _styles(book)
     seen = set()
     for ordinal, node in enumerate(workbook.findall("{*}sheets/{*}sheet"), 1):
+        if ordinal > MAX_SHEETS:
+            raise _Limit(f"Превышен лимит .xlsx · {MAX_SHEETS} листов")
+        profile = dict(
+            sheet=ordinal,
+            columns={},
+            header_row=0,
+            records=0,
+            hidden_rows=0,
+            skipped_columns=0,
+            skipped_rows=0,
+            empty_rows=0,
+            empty_cells=0,
+            ignored_values=0,
+            cached=0,
+            uncached=0,
+            formula_cells=[],
+            amount_formats={},
+            date_formats={},
+        )
+        info["sheets"].append(profile)
         if node.get("state", "visible") != "visible":
+            profile["state"] = "hidden"
             continue
         rid = next((v for k, v in node.attrib.items() if k.endswith("}id")), None)
         target = rels.get(rid, "")
         if not re.fullmatch(r"xl/worksheets/[\w.-]+\.xml", target) or target in seen:
             raise ValueError
         seen.add(target)
-        yield from _records(_xml(book, target), ordinal, shared, styles, epoch, info)
+        yield from _records(_xml(book, target), ordinal, shared, styles, epoch, info, profile)
+        profile["state"] = (
+            "partial"
+            if any(
+                profile[k]
+                for k in (
+                    "hidden_rows",
+                    "skipped_rows",
+                    "skipped_columns",
+                    "ignored_values",
+                    "cached",
+                    "uncached",
+                )
+            )
+            else "read"
+            if profile["records"]
+            else "empty"
+        )
 
 
 def convert(data: bytes, info: dict) -> bytes:
@@ -284,6 +433,7 @@ def convert(data: bytes, info: dict) -> bytes:
     output = io.BytesIO()
     info["formulas"] = 0
     info["expanded"] = 0
+    info.update(format="xlsx", original_sha256=hashlib.sha256(data).hexdigest(), sheets=[])
     summary = _Summary()
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as book:
@@ -293,7 +443,9 @@ def convert(data: bytes, info: dict) -> bytes:
                     json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
                 )
                 if output.tell() > attachments.MAX_BYTES:
-                    raise ValueError
+                    raise _Limit("Снимок .xlsx больше допустимых 2 МБ")
+    except _Limit:
+        raise
     except (
         ValueError,
         KeyError,
@@ -311,6 +463,7 @@ def convert(data: bytes, info: dict) -> bytes:
     if not output.tell():
         raise ValueError("В .xlsx не найдены строки под поддерживаемыми заголовками")
     del info["expanded"]
+    info["complete"] = all(s["state"] in ("read", "empty") for s in info["sheets"])
     info.update(summary.result())
     return output.getvalue()
 
@@ -375,8 +528,7 @@ class _Summary:
                 "",
             )
         )
-        value = fields.get("amount", "").replace(" ", "").replace("\u00a0", "").replace(",", ".")
-        amount = value if re.fullmatch(r"[+-]?\d{1,10}(?:\.\d{1,4})?", value) else ""
+        amount = amount_text(fields.get("amount", ""))
         debt = _DEBT.get(fields.get("debttype", "").casefold(), "")
         if debt:
             self.debts[debt] = self.debts.get(debt, 0) + 1
@@ -419,5 +571,53 @@ def report(summaries):
         label = info.get("label")
         source = info["source"]
         lines.append(f"- {source}" + (f" ({label})" if label else "") + " · " + info["summary"])
+        if info.get("version") and info.get("original_sha256"):
+            state = "разобрано" if info["complete"] else "разобрано с пропусками"
+            lines.append(
+                f"  - Зарегистрировано XLSX · {state} · листов {len(info['sheets'])} · SHA-256 файла `{info['original_sha256']}`, снимка `{info['version']}`."
+            )
+        else:
+            lines.append(
+                "  - Старая выгрузка. Паспорт книги и исходные адреса колонок не сохранены."
+            )
+        for sheet in info.get("sheets", []):
+            n = sheet["sheet"]
+            if sheet["state"] == "hidden":
+                lines.append(f"  - Лист {n} скрыт, пропущен.")
+                continue
+            labels = [f"{col}={value['header']}" for col, value in sheet["columns"].items()]
+            lines.append(
+                f"  - Лист {n}, строк данных {sheet['records']}, заголовки в строке {sheet['header_row']} · "
+                + ", ".join(labels)
+            )
+            for field, title in (("amount_formats", "Суммы"), ("date_formats", "Даты")):
+                if sheet[field]:
+                    lines.append(
+                        f"    - {title} · "
+                        + ", ".join(f"{k} ({v})" for k, v in sheet[field].items())
+                    )
+            skipped = [
+                f"{title} {sheet[field]}"
+                for field, title in (
+                    ("hidden_rows", "скрыто строк"),
+                    ("skipped_rows", "без распознанных данных строк"),
+                    ("skipped_columns", "приватных или неизвестных колонок"),
+                    ("ignored_values", "неподдержанных значений"),
+                    ("empty_rows", "пустых строк"),
+                    ("empty_cells", "пустых или неизвестных ячеек"),
+                )
+                if sheet[field]
+            ]
+            if skipped:
+                lines.append("    - Пропуски · " + ", ".join(skipped))
+            if sheet["formula_cells"]:
+                examples = ", ".join(
+                    f"{cell} · " + ("кэш не проверен" if cached else "неизвестно")
+                    for cell, cached in sheet["formula_cells"]
+                )
+                lines.append(
+                    f"    - Формулы без кэша {sheet['uncached']} (значение неизвестно), с непроверенным кэшем {sheet['cached']}. Примеры · "
+                    + examples
+                )
         lines.extend("  - " + row for row in info["examples"])
     return [*lines, ""]

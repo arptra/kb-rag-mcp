@@ -70,6 +70,26 @@ def _clamp(args, key, low, high):
     args[key] = max(low, min(value, high))
 
 
+def acl_blocked(tool, args, prior):
+    """An ACL failure does not warrant changing provider or index to retry that target."""
+    for event in prior:
+        old = event.get("action", {})
+        if old.get("tool") != tool or old.get("action") != "call":
+            continue
+        error = event.get("error") or (event.get("out") if event.get("code") else "")
+        if not error or not re.search(
+            r"\b(401|403|forbidden|denied|unauthorized)\b", str(error), re.I
+        ):
+            continue
+        original = old.get("arguments", {})
+        keys = (
+            ("document_id", "page_id", "chunk_id") if tool in _DOCUMENTS else ("feature", "query")
+        )
+        if any(args.get(k) and original.get(k) == args[k] for k in keys):
+            return True
+    return False
+
+
 def prepare(source, job, catalog, prior=()):
     """Canonicalize before hashing, checking the stand, and dispatching the exact action."""
     tool = job.get("tool")
@@ -81,6 +101,9 @@ def prepare(source, job, catalog, prior=()):
     schema = spec.get("schema", {})
     props = schema.get("properties", {})
     args = dict(job["arguments"])
+    prior = tuple(prior)
+    if acl_blocked(tool, args, prior):
+        raise ValueError("Доступ к этому запросу MCP запрещён, автоматический повтор исключён")
     if tool in _SEARCH:
         if "top_k" in args and "top_k" in props:
             _clamp(args, "top_k", *_limits(props["top_k"], 1, 20))
@@ -168,8 +191,8 @@ async def recover(co, q, results, receipts=None):
             limit = int(match[1])
             if type(args.get("max_tokens")) is not int or args["max_tokens"] <= limit:
                 continue
+            reason = f"max_tokens: {args['max_tokens']} → {limit} (предел сервера)"
             args["max_tokens"] = limit
-            reason = "новый предел фрагмента"
         elif tool == "kb_system_graph" and (match := _UNKNOWN.fullmatch(message)):
             if (
                 not isinstance(args.get("start_service"), str)
@@ -180,8 +203,9 @@ async def recover(co, q, results, receipts=None):
                 continue
             # The documented root-discovery path returns matches or candidate_services.
             # Never guess a spelling, select an ambiguous service or read a different index.
-            args.pop("start_service")
-            reason = "поиск начального сервиса по функции"
+            reason = (
+                f"start_service: {args.pop('start_service')} → без идентификатора, поиск по функции"
+            )
         else:
             continue
         job = dict(action="call", tool=tool, arguments=args)

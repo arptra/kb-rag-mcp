@@ -106,6 +106,8 @@ async def heartbeat(c):
 
 
 def snapshot(c):
+    from . import case_work
+
     now = time.time()
     owned = c.owned()
     # Read a consistent view while parallel workers may be finishing.
@@ -116,6 +118,7 @@ def snapshot(c):
         latest = c.get("last_event")
         tasks = active_tasks(c, now)
         qs = c.questions()
+        case_work.in_flight(c, qs)
         attempts = c.db.execute(
             "SELECT COUNT(*) FROM attempts WHERE epoch=?", (c.get("epoch"),)
         ).fetchone()[0]
@@ -128,6 +131,9 @@ def snapshot(c):
             "excluded_sources": c.get("excluded_sources", {}),
             "ssh_request": c.get("ssh_request") if state == WAITING else None,
             "state": state,
+            "investigation_status": None if c.get("verification") else case_work.status(qs),
+            "inventory": c.get("inventory", {}),
+            "resources": c.get("resources", {}),
             "stage": "Проверка завершена"
             if report.name == "verify.md" and state == "готово"
             else stage.get("label"),
@@ -146,6 +152,10 @@ def snapshot(c):
 
 def show(state, show_questions=True):
     print(f"{state['case']} · {state['state']}", flush=True)
+    if result := state.get("investigation_status"):
+        from .case_work import RESULTS
+
+        print("Итог расследования · " + RESULTS[result], flush=True)
     if state.get("data_mode") == "production":
         print(
             "Продакшен · записи из приложений · на стенде только структура и синтетические проверки",

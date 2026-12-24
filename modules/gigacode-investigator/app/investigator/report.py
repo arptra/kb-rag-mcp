@@ -1,7 +1,16 @@
 import json
 import shlex
 
-from . import counterfactual, initiative
+from . import (
+    case_work,
+    counterfactual,
+    initiative,
+    kb_route,
+    mechanisms,
+    metadata,
+    reconciliation,
+    source_focus,
+)
 from .active import narrative
 from .common import dump, write
 from .roles import MODEL_ROLES
@@ -21,6 +30,15 @@ def render(c):
     ]
     rows = c.rows()
     questions = {q["id"]: q for q in c.questions()}
+    if not c.get("verification"):
+        lines.extend(
+            [
+                "Итог расследования · "
+                + case_work.RESULTS[case_work.status(list(questions.values()))]
+                + ".",
+                "",
+            ]
+        )
     journals = {qid: q["active"] for qid, q in questions.items() if q.get("active")}
     if journals:
         path = f"experiments-v{c.get('epoch')}.json"
@@ -95,6 +113,7 @@ def render(c):
     if not registry:
         lines.append("Источники для инструментальных проверок не настроены.")
     lines.append("")
+    lines.extend(case_work.overview(c))
     first = None
     repeats = 0
     for q in c.questions():
@@ -115,6 +134,19 @@ def render(c):
             lines.extend(["Сверка сумм в локальных выгрузках", ""])
             lines.extend("- " + line for line in q["amount_observations"])
             lines.append("")
+        for section in (
+            reconciliation.report,
+            source_focus.narrative,
+            kb_route.narrative,
+            metadata.narrative,
+            mechanisms.narrative,
+            case_work.narrative,
+        ):
+            content = section(q)
+            if content:
+                lines.extend([*content, ""])
+        if advice := mechanisms.recommendation(q):
+            lines.extend([advice, ""])
         if q.get("test_gap") and not q.get("flow", {}).get("tests"):
             lines.extend([q["test_gap"], ""])
         if q.get("plsql_only"):
@@ -160,6 +192,14 @@ def render(c):
             lines.extend(["", "Охват исходников", ""])
             for name, s in q["sweeps"].items():
                 lines.append("- " + describe(name, s))
+                if text := s.get("legacy_text"):
+                    lines.append(
+                        f"  Дополнительный текстовый индекс · файлов {text['indexed']}, отклонено {text['excluded']}, "
+                        f"совпадений {text['matches']}. Только ориентиры. Первые {len(text['leads'])} ниже."
+                    )
+                    lines.extend(
+                        f"  - {v['path']} · строка {v['line']} · {v['kind']}" for v in text["leads"]
+                    )
                 if s.get("ledger"):
                     lines.append(f"  Журнал файлов и цитат · [{s['ledger']}]({s['ledger']})")
                 if s.get("reasons"):

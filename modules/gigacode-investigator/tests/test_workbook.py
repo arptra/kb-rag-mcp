@@ -1,6 +1,7 @@
 """Actual OOXML tables in the local incident intake, without external Office software."""
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -11,12 +12,19 @@ import tempfile
 import unittest
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 from xml.sax.saxutils import escape
 from zipfile import ZIP_DEFLATED, ZipFile
 
 APP = Path(__file__).resolve().parents[1] / "app"
 sys.path.insert(0, str(APP))
-from investigator import attachments, boundary, local_history, prompt_input  # noqa: E402
+from investigator import (  # noqa: E402
+    attachments,
+    boundary,
+    local_history,
+    prompt_input,
+    reconciliation,
+)
 from investigator.store import Case  # noqa: E402
 
 FIRST = "attachment-1234567.xlsx"
@@ -176,6 +184,100 @@ class WorkbookInput(unittest.TestCase):
                 self.assertNotIn(marker, data["out"])
         self.assertTrue(any("формул" in x for x in c.get("input_warnings")))
         self.assertNotIn(FIRST, (c.path / "ticket.md").read_text())
+
+    def test_two_books_are_registered_with_profile_and_replayable_coordinates(self):
+        for filename, amount in ((FIRST, "522,25"), (SECOND, "523,25")):
+            with (
+                ZipFile(io.BytesIO(workbook(sheet_count=2))) as origin,
+                ZipFile(filename, "w") as dest,
+            ):
+                for name in origin.namelist():
+                    data = origin.read(name)
+                    if name.startswith("xl/worksheets"):
+                        data = data.replace(
+                            b'<c r="D5"><v>522.25</v></c>',
+                            f'<c r="D5" t="inlineStr"><is><t>{amount}</t></is></c>'.encode(),
+                        )
+                        data = data.replace(b"<v>777999</v>", b"", 1)
+                        if name.endswith("2.xml"):
+                            data = data.replace(b"OP-510", b"OP-910")
+                            data = data.replace(b'<c r="D9"><v>522.25</v></c>', b'<c r="D9"/>')
+                    dest.writestr(name, data)
+        self.run_cli(
+            "run", "--complaint", f"Почему расходятся суммы операции OP-510? Выгрузки {NAMES}."
+        )
+        c = self.case()
+        self.assertEqual(len(c.get("workbook_summaries")), 2)
+        for filename, info in zip((FIRST, SECOND), c.get("workbook_summaries"), strict=True):
+            source = c.get("config")["sources"][info["source"]]
+            self.assertEqual(
+                info["original_sha256"], hashlib.sha256(Path(filename).read_bytes()).hexdigest()
+            )
+            self.assertEqual(info["version"], source["version"])
+            self.assertFalse(info["complete"])
+            self.assertEqual(len(info["sheets"]), 2)
+            for profile in info["sheets"]:
+                self.assertEqual(profile["columns"]["D"]["header"], "Сумма")
+                self.assertEqual(profile["records"], 2)
+                self.assertEqual(profile["header_row"], 2)
+                self.assertEqual(profile["date_formats"]["ISO"], 2)
+                self.assertEqual(profile["amount_formats"]["запятая"], 1)
+                self.assertEqual((profile["cached"], profile["uncached"]), (1, 1))
+            Path(filename).unlink()
+            result = local_history.lookup(source, "operation=OP-510", 2)
+            self.assertEqual(result["workbook_cells"][0]["columns"]["amount"], "D5")
+        question = c.questions()[0]
+        match = question["local_match"]
+        self.assertEqual(match["state"], "unambiguous", match)
+        self.assertEqual(match["branches"][0]["attempt"], "A7")
+        self.assertIn("Значения различаются", question["amount_observations"][0])
+        report = (c.path / "report.md").read_text()
+        for item in ("H5", "неизвестно", "H9", "522.25", "523.25", "заголовки", "SHA-256"):
+            self.assertIn(item, report)
+        self.assertNotIn("777999", report)
+
+    def test_two_possible_attempts_remain_open(self):
+        Path(FIRST).write_bytes(workbook())
+        with ZipFile(io.BytesIO(workbook())) as origin, ZipFile(SECOND, "w") as dest:
+            for name in origin.namelist():
+                dest.writestr(name, origin.read(name).replace(b"A7", b"A8"))
+        self.run_cli(
+            "run", "--complaint", f"Почему расходятся суммы операции OP-510? Выгрузки {NAMES}."
+        )
+        c = self.case()
+        question = c.questions()[0]
+        match = question["local_match"]
+        self.assertEqual(match["state"], "ambiguous", match)
+        self.assertEqual(
+            [(b["attempt"], b["status"]) for b in match["branches"]],
+            [("A7", "open"), ("A8", "open")],
+        )
+        self.assertFalse(question["amount_observations"])
+        self.assertFalse(question.get("decision"))
+
+    def test_sheet_limit_and_invalid_receipt_cannot_count_as_full_coverage(self):
+        Path(FIRST).write_bytes(workbook(sheet_count=65))
+        with self.assertRaisesRegex(ValueError, "64 листов"):
+            attachments.collect([FIRST])
+        Path(FIRST).write_bytes(workbook())
+        Path(SECOND).write_bytes(workbook(amount="254.02"))
+        self.run_cli(
+            "run", "--complaint", f"Почему расходятся суммы операции OP-510? Выгрузки {NAMES}."
+        )
+        c = self.case()
+        q = c.questions()[0]
+        cfg = c.get("config")
+        co = SimpleNamespace(c=c, sources=cfg["sources"], cfg=cfg)
+        entries = [e for e in c.rows(q["id"]) if e["kind"] == "lookup"]
+        history = [dict(id=e["id"], **json.loads(e["intent"])) for e in entries]
+        self.assertTrue(reconciliation.observations(co, q, history))
+        first = entries[0]
+        receipt = c.receipt(first)
+        self.assertEqual(receipt["workbook_cells"][0]["columns"]["amount"], "D5")
+        receipt["record_numbers"][0] = 2
+        (c.path / first["result"]).write_text(json.dumps(receipt))
+        self.assertFalse(reconciliation.observations(co, q, history))
+        self.assertEqual(q["local_match"]["state"], "blocked")
 
     def test_ticket_local_summary_does_not_invent_an_operation(self):
         folder = self.root / "caseload"

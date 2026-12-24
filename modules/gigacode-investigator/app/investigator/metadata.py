@@ -95,6 +95,145 @@ def _identifier(value, q):
     }
 
 
+_VISIBILITY = (
+    "Только возвращённые метаданные. Права SELECT могут скрывать FK в information_schema. "
+    "Неполный ответ или отсутствие строки не доказывает отсутствие связи."
+)
+
+
+def _foreign_keys(out, q, database, schema, table, receipt):
+    """Require complete, ordered pairs of columns. Never infer endpoints from the FK name."""
+    try:
+        data = json.loads(out)
+    except (ValueError, TypeError, RecursionError):
+        return []
+    if isinstance(data, dict):
+        root = {_key(k): v for k, v in data.items()}
+        if root.get("error") or root.get("truncated") or root.get("hasmore"):
+            return []
+        if database and any(v != database for k, v in root.items() if k in _DATABASE):
+            return []
+        data = next(
+            (
+                root[k]
+                for k in ("foreignkeys", "relationships", "constraints", "rows", "results")
+                if k in root
+            ),
+            [],
+        )
+    if not isinstance(data, list):
+        return []
+    groups = {}
+    invalid = set()
+    for raw in data:
+        if not isinstance(raw, dict):
+            continue
+        row = {_key(k): v for k, v in raw.items()}
+
+        def field(*keys, default="", row=row):
+            values = [row[k] for k in keys if k in row]
+            if not values:
+                return default
+            return values[0] if all(v == values[0] for v in values) else None
+
+        name = field("constraintname", "fkname", "name")
+        if not _identifier(name, q):
+            continue
+        kind = field("constrainttype", "type")
+        if not isinstance(kind, str) or kind.upper().replace("_", " ") not in {"FOREIGN KEY", "FK"}:
+            invalid.add(name)
+            continue
+        db = field(*_DATABASE, "tablecatalog", "sourcedatabase", default=database)
+        src = field(*_SCHEMA, "sourceschema", default=schema)
+        source = field(*_TABLE, "sourcetable", default=table)
+        target_db = field(
+            "referencedtablecatalog", "targetdatabase", "referenceddatabase", default=db
+        )
+        dst = field(
+            "referencedtableschema", "referencedschema", "targetschema", "foreigntableschema"
+        )
+        target = field("referencedtablename", "referencedtable", "targettable", "foreigntable")
+        cols = field("columnname", "column", "sourcecolumn", "columns", "sourcecolumns")
+        refs = field(
+            "referencedcolumnname",
+            "referencedcolumn",
+            "targetcolumn",
+            "foreigncolumnname",
+            "referencedcolumns",
+            "targetcolumns",
+        )
+        pos = field("ordinalposition", "position", "ordinal", default=1)
+        if not isinstance(cols, list):
+            cols = [cols]
+        if not isinstance(refs, list):
+            refs = [refs]
+        if (
+            not cols
+            or len(cols) != len(refs)
+            or type(pos) is not int
+            or pos < 1
+            or source != table
+            or (schema and src != schema)
+            or (database and db != database)
+            or any(v != "" and not _identifier(v, q) for v in (db, target_db))
+            or not all(_identifier(v, q) for v in (src, source, dst, target, *cols, *refs))
+        ):
+            invalid.add(name)
+            continue
+        origin = ".".join(v for v in (db, src, source) if v)
+        dest = ".".join(v for v in (target_db, dst, target) if v)
+        group = groups.setdefault(name, dict(source=origin, target=dest, pairs={}))
+        if group["source"] != origin or group["target"] != dest:
+            invalid.add(name)
+        for i, pair in enumerate(zip(cols, refs, strict=True), pos):
+            if i in group["pairs"]:
+                invalid.add(name)
+            group["pairs"][i] = pair
+    result = []
+    for name, group in groups.items():
+        pairs = group["pairs"]
+        if name in invalid or set(pairs) != set(range(1, len(pairs) + 1)):
+            continue
+        columns, targets = zip(*(pairs[k] for k in sorted(pairs)), strict=True)
+        if len(set(columns)) != len(pairs) or len(set(targets)) != len(pairs):
+            continue
+        result.append(
+            dict(
+                name=name,
+                type="FOREIGN KEY",
+                source=group["source"],
+                target=group["target"],
+                columns=list(columns),
+                target_columns=list(targets),
+                receipt=receipt,
+            )
+        )
+    return result
+
+
+def narrative(q):
+    reads = q.get("metadata_reads", [])
+    if not reads:
+        return []
+    lines = []
+    for row in reads:
+        for fk in row.get("foreign_keys", []):
+            lines.append(
+                f"{fk['receipt']} · {row['source']}/{row['tool']} · {fk['type']} {fk['name']} · "
+                f"{fk['source']} ({', '.join(fk['columns'])}) → "
+                f"{fk['target']} ({', '.join(fk['target_columns'])})."
+            )
+        if row.get("limit"):
+            lines.append(
+                f"{row['id']} · {row['source']} · information_schema, до {row['limit']} строк. "
+                "Локальные колонки и имена ограничений не определяют целевую таблицу FK."
+            )
+    if not any(row.get("foreign_keys") for row in reads):
+        lines.append("Направление внешних ключей по доступным полям не подтверждено.")
+    lines.append(_VISIBILITY)
+    return lines
+
+
 def _names(out, step, q, database=""):
     """Only take identifiers from the metadata collection matching the requested action."""
     try:
@@ -295,7 +434,15 @@ async def collect(co, q):
         ):
             return []
         names = _names(receipt.get("out"), step, q, database) if not receipt["code"] else []
-        reads.append(dict(criteria, id=receipt["id"], code=receipt["code"], names=names))
+        summary = dict(criteria, id=receipt["id"], code=receipt["code"], names=names)
+        if step == "links":
+            links = (
+                _foreign_keys(receipt.get("out"), q, database, schema, table, receipt["id"])
+                if not receipt["code"]
+                else []
+            )
+            summary.update(foreign_keys=links, visibility=_VISIBILITY)
+        reads.append(summary)
         co.c.save(q)
         return names
 
@@ -406,6 +553,9 @@ async def fallback(co, q):
             id=result["id"],
             code=result["code"],
             names=[],
+            limit=200,
+            visibility=_VISIBILITY,
+            foreign_keys=[],
         )
     )
     co.c.save(q)

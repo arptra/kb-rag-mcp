@@ -189,11 +189,12 @@ _ROUTINE_BODY = re.compile(r"\b(?:is|as|begin)\b|;", re.I)
 _STATEMENT = re.compile(r"(?:[;]|\b(?:begin|then|else|loop|execute|call))\s*$", re.I)
 
 
-def extract(path, text):
+def extract(path, text, *, trace=None):
     """Return lexical declarations, calls and table access with caller and enclosing scope."""
     code = mask(text, identifiers=True)
     container = operation = owner = scope = ""
     stack = []
+    active = ("", 0)
     depth = 0
     cursor = 0
     line = 1
@@ -208,8 +209,10 @@ def extract(path, text):
             if closing in {"IF", "LOOP", "CASE"}:
                 continue
             depth = max(0, depth - 1)
-            if stack and (closing == scope.upper() or (not closing and depth <= stack[-1][2])):
-                owner, scope, _ = stack.pop()
+            if stack and (closing == scope.upper() or (not closing and depth <= stack[-1][-1])):
+                owner, scope, active, _ = stack.pop()
+                if trace is not None:
+                    trace.append((line + 1, *active))
             elif closing and closing == container.upper():
                 container = operation = owner = scope = ""
                 stack.clear()
@@ -228,9 +231,15 @@ def extract(path, text):
                 operation = scope = ""
                 stack.clear()
                 depth = 0
-                yield name, "type", number, owner, ""
+                active = (name.upper(), number)
+                if trace is not None:
+                    trace.append((number, *active))
+                yield name, "ref" if decl == "package" else "type", number, owner, ""
                 continue
             if decl == "method":
+                if re.match(r"\s*;", code[m.end() : m.end() + 100]):
+                    yield name, "ref", number, container, name
+                    continue
                 operation = scope = name
                 owner = container
                 stack.clear()
@@ -242,8 +251,11 @@ def extract(path, text):
                     # A forward declaration or a package specification is not the body.
                     yield name, "ref", number, enclosing, name
                     continue
-                stack.append((owner, scope, depth))
+                stack.append((owner, scope, active, depth))
                 owner, scope = enclosing, name
+            active = ((owner + "." + name if owner else name).upper(), number)
+            if trace is not None:
+                trace.append((number, *active))
             yield name, "method", number, owner, scope
         elif m["table"] or m["entity"] or (raw.startswith("::[") and len(names) == 1):
             if name.lower() not in {"set", "values", "select", "only", "table"}:
@@ -265,3 +277,168 @@ def identifiers(name, kind, owner, scope):
         target = owner.upper() + "." + target
     caller = (owner + "." if owner else "") + scope
     return short, target, caller.upper()
+
+
+# These clues describe syntax, not execution or the values of any historical transaction.
+_MONEY = re.compile(
+    r"(?i)amount|balance|(?:^|[_.])(?:amt|sum|suma|summa|debt|total|principal|pay|fee|share|interest|penalty)(?:$|[_.])"
+)
+_EXPRESSION = re.compile(
+    rf"(?i)(?<![\w$#])(?P<field>{_CHAIN})\s*(?P<op>>=|<=|<>|!=|==|>|<|=|is\s+(?:not\s+)?null\b)\s*(?P<value>[+-]?(?:\d+(?:\.\d+)?|\.\d+)|{_CHAIN})?"
+)
+_ASSIGN = re.compile(
+    rf"(?i)(?<![\w$#])(?P<field>{_CHAIN})\s*(?P<op>:=|=>)\s*(?P<value>[^;]{{1,480}})"
+)
+_ARG = re.compile(rf"(?i)\b({_ID})\s+((?:in\s+)?out|in)\b")
+_FLOW = re.compile(
+    rf"(?ix)(?P<dynamic>\b(?:execute\s+immediate|dbms_sql\s*\.|open\s+{_ID}\s+for\s+(?!select\b)|"
+    r"pragma\s+macro\s*\(|wrapped\b|dbms_utility\.exec_ddl_statement))|"
+    r"(?P<retry>\b(?:\w*retry\w*|reprocess\w*|redeliver\w*|repeat\w*)\b)|"
+    r"(?P<rollback>\b(?:rollback|reverse\w*|reversal\w*|storno\w*|cancel\w*)\b)|"
+    r"(?P<exception>\b(?:raise\w*|exception|when\s+others)\b)|"
+    r"(?P<round>\b(?:round|trunc|ceil|floor)\s*\()|"
+    r"(?P<output>\breturn\s+[^;]{1,120})"
+)
+_SENSITIVE_LINE = re.compile(
+    r"(?i)bearer|token|credential|password|secret|private.?key|\d{7}|(?:client|customer|account|card|operation|loan)_?id\b|://"
+)
+_SINGLE = re.compile(_CHAIN, re.I)
+_IF_PREFIX = re.compile(r"(?i)(?:^|;|\bbegin)\s*if\s*(\()?\s*$")
+_THEN = re.compile(r"(?i)\s*(\))?\s*then\b")
+_BRANCH_OUTCOMES = re.compile(
+    rf"(?i)\s+return\s+({_ID})\s*;\s*else\s+return\s+({_ID})\s*;\s*end\s+if\s*;"
+)
+
+
+def _outcomes(code, line, offset, match, op):
+    """Only an isolated IF predicate and two direct, unquoted labels have comparable outcomes."""
+    prefix = _IF_PREFIX.search(line, 0, match.start())
+    right = match.end("op" if op.startswith("is ") else "value")
+    then = _THEN.match(code, offset + right)
+    if not prefix or not then or bool(prefix[1]) != bool(then[1]):
+        return {"simple": False}
+    labels = _BRANCH_OUTCOMES.match(code, then.end())
+    if labels and labels[1].lower() != labels[2].lower() and not _PRIVATE.search(labels[0]):
+        return dict(simple=True, then_label=labels[1], else_label=labels[2])
+    return {"simple": True}
+
+
+def _safe_expr(value):
+    return " ".join(value.split())[:200]
+
+
+def facts(text, start=1, *, calls=True):
+    """Stream sanitized lexical facts with absolute source positions, never literal strings."""
+    code = mask(text)
+    line_end = -1
+    for n, line in enumerate(code.split("\n"), start):
+        line_start = line_end + 1
+        line_end = line_start + len(line)
+        if _SENSITIVE_LINE.search(line):
+            if _FLOW.search(line) and any(m["dynamic"] for m in _FLOW.finditer(line)):
+                yield dict(kind="dynamic", line=n, expression="динамический SQL")
+            continue
+        for m in _FLOW.finditer(line):
+            if m.lastgroup == "output" and re.fullmatch(
+                r"(?i)return\s+(?:number|varchar2?|integer|boolean|date)(?:\s+(?:as|is))?",
+                m[0].strip(),
+            ):
+                continue
+            yield dict(kind=m.lastgroup, line=n, expression=_safe_expr(m[0]))
+        for m in _ARG.finditer(line):
+            if _MONEY.search(m[1]):
+                for direction, kind in (("in", "input"), ("out", "output")):
+                    if direction in m[2].lower():
+                        yield dict(kind=kind, line=n, field=m[1], expression=_safe_expr(m[0]))
+        for m in _ASSIGN.finditer(line):
+            field, rhs = m["field"], m["value"].strip()
+            if m["op"] == "=>":
+                rhs = re.split(r"[,)]", rhs, 1)[0].strip()
+            if not _MONEY.search(field) and not _MONEY.search(rhs):
+                continue
+            yield dict(
+                kind="pass" if _SINGLE.fullmatch(rhs) and rhs.upper() != "NULL" else "assign",
+                line=n,
+                field=field,
+                target=_safe_expr(rhs),
+                expression=_safe_expr(m[0]),
+            )
+        for m in _EXPRESSION.finditer(line):
+            op = " ".join(m["op"].lower().split())
+            if op == "=" and line[m.end("op") :].startswith(">"):
+                continue
+            val = "null" if op.startswith("is ") else m["value"]
+            if (
+                not val
+                or op.startswith("is ")
+                and not re.search(r"\bis\s+(?:not\s+)?null\b", m[0], re.I)
+            ):
+                continue
+            kind = (
+                "assign"
+                if op == "="
+                and re.search(r"(?i)\bset\b", line[: m.start()])
+                and not re.search(r"(?i)\bwhere\b", line[: m.start()])
+                else "condition"
+            )
+            if kind == "assign" and not _MONEY.search(m["field"]):
+                continue
+            if re.match(r"\d", val) and re.match(r"[\w.]", line[m.end() :]):
+                continue
+            yield dict(
+                kind=kind,
+                line=n,
+                field=m["field"],
+                op=op,
+                value=val,
+                **(_outcomes(code, line, line_start, m, op) if kind == "condition" else {}),
+                expression=_safe_expr(
+                    m["field"] + " " + op + ("" if op.startswith("is ") else " " + val)
+                ),
+            )
+    if not calls:
+        return
+    for name, kind, n, _, _ in extract("", text):
+        if kind == "call" and not _PRIVATE.search(name):
+            yield dict(kind="call", target=name, line=start + n - 1, expression=name + "(…)")
+
+
+_SYNONYM = re.compile(
+    rf"(?i)\bcreate\s+(?:or\s+replace\s+)?(?:public\s+)?synonym\s+({_CHAIN})\s+for\s+({_CHAIN})"
+)
+
+
+def sites(path, text, start=1):
+    """Emit positions for the local queue. An enclosing lexical unit may span many read windows."""
+    from bisect import bisect_right
+
+    trace = []
+    for name, kind, n, owner, scope in extract(path, text, trace=trace):
+        if kind == "call":
+            symbol = (owner + "." + scope if owner else scope).upper()
+            decl = trace[-1][2] if trace else 0
+            yield (
+                symbol,
+                decl + start - 1 if decl else 0,
+                dict(kind="call", line=n + start - 1, target=name, expression=name + "(…)"),
+            )
+    trace.sort(key=lambda t: t[0])
+    offsets = [t[0] for t in trace]
+    for fact in facts(text, start, calls=False):
+        i = bisect_right(offsets, fact["line"] - start + 1) - 1
+        _, symbol, decl = trace[i] if i >= 0 else (0, "", 0)
+        yield symbol, decl + start - 1 if decl else 0, fact
+    masked = mask(text)
+    for m in _SYNONYM.finditer(masked):
+        if not _PRIVATE.search(m[0]):
+            alias, target = key(m[1]).split(".")[-1], key(m[2]).split(".")[-1]
+            yield (
+                alias,
+                0,
+                dict(
+                    kind="alias",
+                    target=target,
+                    line=start + masked.count("\n", 0, m.start()),
+                    expression=alias + " → " + target,
+                ),
+            )
