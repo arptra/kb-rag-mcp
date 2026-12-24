@@ -13,7 +13,8 @@ from pathlib import Path
 from test_acceptance import ROOT, git
 
 sys.path.insert(0, str(ROOT / "app"))
-from investigator import code_request
+from investigator import code_request, routing
+from investigator.boundary import Scope
 from investigator.engine import Coordinator
 from investigator.store import Case
 
@@ -287,3 +288,25 @@ if 'ticket' in body:
         self.assertIn("LimitRule.java", self.paths)
         self.assertEqual(sum(k == "split" for _, k, _, _ in self.rows), 1)
         self.assertEqual(len(list(self.home.glob("*/state.sqlite"))), 1)
+
+    def test_follow_up_identifiers_cannot_reach_the_stand(self):
+        case = Case(self.root / "protected", create=True)
+        self.addCleanup(case.db.close)
+        case.put("epoch", 1)
+        case.put("config", self.cfg)
+        code_request.enqueue(
+            case, "Проверь код LoanApi. У операции loanId=PRIVATE-CREDIT была ошибка"
+        )
+        scope = Scope(case)
+        self.assertFalse(
+            scope.allowed({"kind": "git"}, {"action": "test", "input": {"x": "PRIVATE-CREDIT"}})
+        )
+        self.assertFalse(
+            scope.allowed({"kind": "graph_http"}, {"action": "search", "query": "PRIVATE-CREDIT"})
+        )
+        self.assertTrue(scope.allowed({"kind": "git"}, {"action": "search", "query": "LoanApi"}))
+
+    def test_named_targets_cannot_disappear_after_six_hits(self):
+        names = [f"src/Branch{n}.java" for n in range(14)]
+        q = {"id": "Q1", "quote": "Проверь код " + " ".join(names)}
+        self.assertEqual(routing.pending_targets({}, {}, [], q), names)

@@ -220,7 +220,8 @@ def check_selection(q, d):
         quote = history.get("quote") if isinstance(history, dict) else ""
         label = target.rsplit("/", 1)[-1].rsplit(".", 1)[0]
         if (
-            isinstance(quote, str)
+            d.get("kind") in {"incident", "trace"}
+            and isinstance(quote, str)
             and re.search(r"(?<![\w$])" + re.escape(label) + r"(?![\w$])", quote)
             and len(
                 {s["path"] for s in candidates if s["path"].split("/")[-1] == target.split("/")[-1]}

@@ -103,12 +103,21 @@ class Scope:
             if file.is_file():
                 self.text += "\n" + file.read_text(encoding="utf-8")
         self.remember(self.text)
+        # A follow-up can introduce a previously unseen production identifier.
+        # Protect it without treating a hint as a source of historical evidence.
+        for item in case.get("code_requests", []):
+            if item.get("epoch") == case.get("epoch"):
+                self.remember(item["text"])
         for src in case.get("config")["sources"].values():
             if src.get("attachment") and src["kind"] == "history_files":
                 self._attachment(src)
 
     def remember(self, text):
-        for m in _VALUE.finditer(text):
+        # In "операции loanId=..." the first match consumes the next label.
+        # Restart at the value to also capture the actual identifier.
+        offset = 0
+        while m := _VALUE.search(text, offset):
+            offset = m.start(3)
             label, marker, value = m.groups()
             value = value.rstrip(".")
             if (

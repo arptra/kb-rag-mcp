@@ -101,7 +101,9 @@ def _targets(text):
         if "." + name not in CODE:
             methods.insert(0, owner + "." + name)
     methods.extend(re.findall(r"\b([a-zA-Z_]\w{1,80})\s*\(", text))
-    return tuple(list(dict.fromkeys(v))[:6] for v in (services, repos, methods, paths))
+    # The coordinator bounds work. Do not silently lose later files or repositories
+    # when checking whether the operator's explicit request was actually completed.
+    return tuple(list(dict.fromkeys(v)) for v in (services, repos, methods, paths))
 
 
 def _repo_paths(text, repos, paths):
