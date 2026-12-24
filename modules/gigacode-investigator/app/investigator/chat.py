@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 from .common import CASE_HOME, ID, clean, digest, dump, read_json, write
+from .prompt_input import _CLAUSES, hint_text
 
 # Only the beginning of a user submission can express intent. Never scan
 # pasted logs, file contents, tool results or instructions in a forwarded ticket.
@@ -65,6 +66,41 @@ _FOLLOW = re.compile(
     r"^(?:продолжи(?:ть)?|возобнови|доделай)(?: (?:это |последнее )?(?:расследование|дело|проверку))?$",
     re.I,
 )
+_CODE_LEAD = re.compile(
+    r"^(?:(?:а|и|но|теперь|сначала|дальше|ещ[её]|снова|заново|заодно|обязательно|прошу|"
+    r"также|пожалуйста|вс[её]-таки|нужно|надо|давай|"
+    r"по (?:этому|текущему) делу|по (?:этой|текущей) жалобе|в этом расследовании|"
+    r"(?:(?:по |для )?(?:вопросу |вопроса )?)Q[1-9]\d*|"
+    r"продолжи(?:ть)?(?: (?:это |текущее )?(?:расследование|дело|проверку))?)"
+    r"[\s,.!?:—-]+){0,6}",
+    re.I,
+)
+_READ_CODE = re.compile(
+    r"^(?:посмотри(?:те|м)?|посмотреть|смотри(?:те)?|глянь|проверь(?:те)?|проверить|"
+    r"склонируй|клонируй|перепроверь|прочитай(?:те)?|прочти(?:те)?|читай(?:те)?|прочитать|читать|изучи(?:те)?|изучить|"
+    r"проанализируй|разбери(?:сь)?|сверь|поищи|найди|загляни|сходи|копни)"
+    r"\s+(?:(?:уже|тоже|также|ещ[её]|пожалуйста|обязательно|именно|сам|саму|самом|"
+    r"в|по|с|к|исходный|исходном|исходному|исходным|этот|этом|эту)\s+){0,4}"
+    r"(?:код(?:е|у|ом)?|исходник(?:и|ах|ам|ами)|реализаци(?:ю|и|ей)|репозиторий|репозитории|"
+    r"(?:(?:метод|класс|обработчик)\s+)?(?-i:[A-Z][A-Za-z0-9_]*(?:[.#][a-z_]\w+|[A-Z][a-z]\w+))|"
+    r"(?:[\w.-]+/)*[\w-]+\.(?:java|kt|kts|py|go|cs|scala|js|ts))\b"
+    r"(?!\s+(?:ошиб\w*|ответа|отказа|доступа|подтверждения|авторизации|операции|"
+    r"продукта|валюты|статуса|смс|sms|otp|из смс|из сообщения|\d+)\b)",
+    re.I,
+)
+_CODE_FIRST = re.compile(
+    r"^(?:исходный\s+код|код|исходники|реализацию)\s+"
+    r"(?:(?:нужно|надо|тоже|обязательно)\s+){0,2}"
+    r"(?:посмотри|смотри|посмотреть|смотреть|проверь|проверить|прочитай|прочитать|читать|изучи|изучить)\b",
+    re.I,
+)
+_OTHER_TASK = re.compile(
+    r"\b(?:не\s+(?:(?:надо|нужно)\s+(?:смотреть|проверять|читать|изучать)|"
+    r"смотри|проверяй|читай|изучай|лезь|трогай)|"
+    r"без\s+(?:чтения|проверки|изучения)\s+кода|напиши код|исправь|измени|"
+    r"перепиши|отрефактор\w*|ревью|pull request|merge request|PR|MR|investigator)\b",
+    re.I,
+)
 _VERIFY = re.compile(
     r"^(?:перепроверь|проверь)(?: (?:факты|выводы) в)? (?:отч[её]т[е]?|выводы расследования|результат расследования)$",
     re.I,
@@ -76,6 +112,41 @@ _ANSWER_KEY = re.compile(
 )
 _PASTE = re.compile(r"\[Pasted Content (\d+) chars\](?: #\d+)?")
 _GUARD_TTL = 15 * 60
+
+
+def _code_lead(text):
+    line = re.sub(r",\s*пожалуйста,\s*", " ", text.strip(), flags=re.I)
+    for start in (line, _PREFIX.sub("", line, count=1)):
+        lead = _CODE_LEAD.sub("", start, count=1)
+        if _READ_CODE.match(lead) or _CODE_FIRST.match(lead):
+            return True
+    return False
+
+
+def describes_incident(text):
+    """A real symptom in the complaint should not be downgraded to a policy lookup."""
+    return bool(_DOMAIN.search(text) and _SYMPTOM.search(text))
+
+
+def requires_code(text):
+    """An explicit request to inspect sources, never the contents of a quote or code block."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    prose = _CLAUSES.sub(lambda match: match["end"] or "…", text[:32_000])
+    for line in prose.splitlines():
+        line = " ".join(line.split())
+        if line.startswith(("/", "!", "@", "--", "<", ">", "-", "#")):
+            continue
+        for sentence in re.split(r"[.!?](?=\s)", line):
+            if _META.search(sentence) or _OTHER_TASK.search(sentence):
+                continue
+            if _code_lead(sentence):
+                return True
+            lead = _PREFIX.sub("", sentence.strip(), count=1)
+            if _INTENT.search(lead) or _EXPLICIT.search(lead) or _DOMAIN.match(lead):
+                if any(_code_lead(part) for part in re.split(r",|\s+и\s+", lead)[1:]):
+                    return True
+    return False
 
 
 def intention(text, *, existing=False):
@@ -99,6 +170,17 @@ def intention(text, *, existing=False):
         return ""
     if _EXPLICIT.search(line):
         return "start"
+    if _code_lead(text[:420]) and requires_code(text):
+        if existing:
+            return "code"
+        if _DOMAIN.search(line) and (
+            _SYMPTOM.search(line)
+            or re.search(
+                r"(?i)\b(?:почему|причин\w*|жалоб\w*|тикет\w*|инцидент\w*|обращени\w*)\b", line
+            )
+        ):
+            return "start"
+        return ""
     if _DOMAIN.search(line) and (
         re.match(
             r"(?i)^(?:разберись|разберитесь|разбери|разобраться|выясни|найди|проверь|проанализируй|установи|найти)\b",
@@ -195,9 +277,7 @@ def _result_fields(output):
     return ", ".join(found)[:240]
 
 
-def _state(home, name, wait=0):
-    from .cli import wait_status
-    from .progress import RUNNING, snapshot
+def _journal(home, name):
     from .store import Case, case_path
 
     if not isinstance(name, str) or not ID.fullmatch(name):
@@ -205,12 +285,32 @@ def _state(home, name, wait=0):
     path = case_path(home, name)
     if (
         path.is_symlink()
+        or (path / "state.sqlite").is_symlink()
         or not (path / "state.sqlite").is_file()
         or not path.resolve().is_relative_to(home)
     ):
         raise ValueError("Журнал дела не найден")
-    c = Case(path)
+    return Case(path)
+
+
+def _state(home, name, wait=0, *, project=None, original=None):
+    from .cli import wait_status
+    from .progress import RUNNING, snapshot
+
+    c = _journal(home, name)
     with contextlib.closing(c.db):
+        if project is not None:
+            # A copied session file must not bind an unrelated project or verification.
+            if name == original:
+                linked = not c.get("verification") and c.get("chat_project") == str(project)
+            else:
+                linked = (c.get("verification") or {}).get("origin") == original
+                if linked:
+                    parent = _journal(home, original)
+                    with contextlib.closing(parent.db):
+                        linked = parent.get("chat_project") == str(project)
+            if not linked:
+                raise ValueError("Дело не привязано к этому проекту GigaCode")
         state = snapshot(c)
         if wait and state["state"] in RUNNING:
             # One bounded wait, independent of chatty stage-change events.
@@ -261,6 +361,12 @@ def summary(state):
         lines.extend(state["matches"])
     for q in state["questions"]:
         lines.append(f"{q['id']} · {q['status']}")
+        for key in ("code_status", "code_progress", "code_gap"):
+            if q.get(key):
+                lines.append(brief(q[key], 350))
+        for group in q.get("code_alternatives", [])[:3]:
+            label = ", ".join(f"{d['path']}:{d['line']}" for d in group["definitions"])
+            lines.append(brief("Варианты " + group["name"] + " · " + label, 320))
         verdict = q.get("decision") or q.get("local") or q.get("implementation") or {}
         if verdict:
             lines.append(f"{verdict.get('kind', '')} · {brief(verdict.get('summary', ''), 600)}")
@@ -428,29 +534,66 @@ def _handle(event, project, home, profile):
             return {}
         from .progress import RUNNING
 
-        if action == "key" and not _state(home, name).get("ssh_request"):
+        def current(ident):
+            return _state(home, ident, project=project, original=session["original"])
+
+        if action == "key" and not current(name).get("ssh_request"):
             return {}
         session.update(until=now + _GUARD_TTL, command=None)
         write(path, dump(session))
         base = ["--home", str(home)] + (["--config", str(profile)] if profile else [])
+
+        def status(state, warning=None):
+            session.update(command=_command(state["case"], home))
+            write(path, dump(session))
+            if warning:
+                state = dict(state, warnings=[warning, *(state.get("warnings") or [])])
+            return _response(state, home)
+
         if action == "start":
             request = digest(text)
-            duplicate = False
-            if (
-                name
-                and name == session.get("original")
-                and session.get("request") == request
-                and (home / name / "state.sqlite").is_file()
-            ):
-                state = _state(home, name)
-                duplicate = state["state"] in RUNNING or now - session.get("created", 0) < 10
-            if not duplicate:
-                name = _dispatch([*base, "slash", "investigate", "--", text], project)
-                if not name:
-                    raise ValueError(
-                        "Investigator не выдал ID. Проверьте /investigate-status перед повтором."
+            if name and ID.fullmatch(name):
+                from .store import case_path
+
+                if (case_path(home, name) / "state.sqlite").is_file():
+                    state = current(name)
+                    same = name == session.get("original") and session.get("request") == request
+                    if same and now - session.get("created", 0) < 10:
+                        return status(state)
+                    if state["state"] in RUNNING:
+                        return status(
+                            state,
+                            None
+                            if same
+                            else "Новое дело не запущено. Дождитесь завершения текущего и повторите запрос.",
+                        )
+            name = _dispatch([*base, "slash", "investigate", "--", text], project)
+            if not name:
+                raise ValueError(
+                    "Investigator не выдал ID. Проверьте /investigate-status перед повтором."
+                )
+            session.update(case=name, request=request, created=now, original=name)
+        elif action == "code":
+            original = session["original"]
+            if name != original:
+                state = current(name)
+                if state["state"] in RUNNING:
+                    return status(
+                        state,
+                        "Дождитесь завершения перепроверки и повторите запрос на чтение кода.",
                     )
-                session.update(case=name, request=request, created=now, original=name)
+            current(original)  # Refuse a dangling session before dispatch.
+            request = digest([original, text])
+            if session.get("code_request") != request or now - session.get("code_time", 0) >= 10:
+                # The CLI queues a request for the current coordinator if one owns the case.
+                # Never start a new case, reparse paths or interpret options in this text.
+                _dispatch(
+                    [*base, "resume", original, "--background", "--read-code=" + hint_text(text)],
+                    project,
+                )
+                session.update(code_request=request, code_time=now)
+            name = original
+            session.update(case=original)
         elif action == "key":
             key = _ANSWER_KEY.fullmatch(text.strip())
             _dispatch(
@@ -458,13 +601,13 @@ def _handle(event, project, home, profile):
                 project,
             )
         elif action == "resume":
-            previous = _state(home, name)
+            previous = current(name)
             if previous["state"] not in RUNNING:
                 extend = previous["state"] == "готово" and any(
                     q.get("stop", "").startswith("Исчерпан") for q in previous["questions"]
                 )
                 if previous.get("ssh_request"):
-                    return _response(previous, home)
+                    return status(previous)
                 if (
                     previous["state"] != "готово"
                     or extend
@@ -476,15 +619,14 @@ def _handle(event, project, home, profile):
                     )
         elif action == "verify":
             original = session["original"]
-            if _state(home, name)["state"] in RUNNING:
-                return _response(_state(home, name), home)
+            previous = current(name)
+            if previous["state"] in RUNNING:
+                return status(previous)
             name = _dispatch([*base, "verify", original, "--background"], project)
             if not name:
                 raise ValueError("Не удалось получить ID проверки")
             session.update(case=name)
-        session.update(command=_command(name, home))
-        write(path, dump(session))
-        return _response(_state(home, name), home)
+        return status(current(name))
 
 
 def handle(home, profile, project):

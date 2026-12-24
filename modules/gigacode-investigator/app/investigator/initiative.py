@@ -489,8 +489,13 @@ def canonical(raw, catalog):
 
 
 def progress(flow):
+    budget = (
+        f" ({flow['origin']}) · раунды {flow['round']}/{flow['round_limit']}"
+        if "origin" in flow
+        else ""
+    )
     return (
-        f"Проверки вопроса {flow['checks']}/{flow['limit']} · вызовы MCP с общим поиском {flow['calls']} · "
+        f"Проверки вопроса {flow['checks']}/{flow['limit']}{budget} · вызовы MCP с общим поиском {flow['calls']} · "
         f"ответы истории с данными {flow['records']} · чтения кода {flow['files']} · "
         f"запуски тестов {flow['tests']} (ошибок {flow['test_errors']}) · повторные запросы к модели {flow['repairs']}"
     )

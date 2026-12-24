@@ -6,10 +6,12 @@ import heapq
 import re
 from collections import defaultdict
 from pathlib import PurePosixPath
+from urllib.parse import unquote, urlsplit
 
+from .access import ssh_url
 from .code_search import declared, terms
 from .common import clean, dump
-from .discovery import READ_VERBS, WRITE_VERBS, remote_url, words
+from .discovery import READ_VERBS, WRITE_VERBS, remote_url, repository_name, scm_tool, words
 
 CODE = {".java", ".kt", ".py", ".go", ".rs", ".js", ".ts", ".scala", ".cs", ".sql"}
 SLUG = re.compile(r"[\w.-]+(?:/[\w.-]+)?")
@@ -27,10 +29,57 @@ _NAMED = re.compile(
 _QUALIFIED = re.compile(r"\b((?:[\w$]+\.)*[A-Z][\w$]*)(?:#|::|\.)([a-zA-Z_][\w$]*)\b")
 
 
+_URL = re.compile(r"(?:[\w+.-]+://|git@)\S+")
+_BITBUCKET_NAME = re.compile(
+    r"(?i)\b(?:bitbucket|битбакет[ае]?)\b(?:\s*[:=]\s*|\s+)"
+    r"([a-z][\w.-]*/[a-z][\w.-]*|[a-z][\w]*[-_][\w.-]+)(?![\w/@:])"
+)
+_BITBUCKET = re.compile(
+    r"/(?:projects/([\w.-]+)/repos/([\w.-]+)(?:/browse(?:/([^?#]*))?)?|"
+    r"scm/([\w.-]+)/([\w.-]+)\.git)/?$",
+    re.I,
+)
+
+
+def _bitbucket_targets(text):
+    """Discard host, credentials, revision and query. A pasted link is only a search key."""
+    for raw in _URL.findall(text):
+        try:
+            url = urlsplit(raw.rstrip(".,;)>»\"'"))
+            if (
+                url.scheme not in ("http", "https")
+                or not url.hostname
+                or url.username
+                or url.password
+            ):
+                continue
+        except ValueError:
+            continue
+        match = _BITBUCKET.search(url.path)
+        if not match:
+            continue
+        project, name, path, owner, slug = match.groups()
+        key = repository_name({"projectKey": project or owner, "slug": name or slug})
+        if "/" not in key:
+            continue
+        path = unquote(path or "").rstrip("/")
+        line = re.fullmatch(r"L?(\d{1,7})", url.fragment)
+        yield (
+            key,
+            (path, int(line[1]) if line else 0) if len(path) <= 200 and code_path(path) else None,
+        )
+
+
 def _targets(text):
     """Extract search keys only. A ticket cannot add remotes, revisions or tools."""
-    text = re.sub(r"(?:[\w+.-]+://|git@)\S+", " ", text)
-    services, repos, methods = [], [], []
+    urls = list(_bitbucket_targets(text))
+    text = _URL.sub(" ", text)
+    services, repos, methods = [], [key for key, _ in urls], []
+    repos.extend(
+        name.rstrip(".").removesuffix(".git")
+        for name in _BITBUCKET_NAME.findall(text)
+        if name.isascii() and ".." not in name and len(name) <= 160
+    )
     for kind, token in _NAMED.findall(text):
         token = token.rstrip(".")
         if not token or not token.isascii() or len(token) > 160 or ".." in token:
@@ -41,7 +90,8 @@ def _targets(text):
             services.append(token)
         elif "/" not in token:
             methods.append(token)
-    paths = [(p, int(n or 0)) for p, n in _FILE.findall(text) if code_path(p) and len(p) <= 200]
+    paths = [pair for _, pair in urls if pair]
+    paths.extend((p, int(n or 0)) for p, n in _FILE.findall(text) if code_path(p) and len(p) <= 200)
     for name, line in re.findall(r"\b([A-Z][A-Za-z0-9_$]+)(?::|#L)(\d{1,7})\b", text):
         if name.isupper():
             continue
@@ -52,6 +102,25 @@ def _targets(text):
             methods.insert(0, owner + "." + name)
     methods.extend(re.findall(r"\b([a-zA-Z_]\w{1,80})\s*\(", text))
     return tuple(list(dict.fromkeys(v))[:6] for v in (services, repos, methods, paths))
+
+
+def _repo_paths(text, repos, paths):
+    """Bind a file to its URL or adjacent repository label, never by blind zip order."""
+    if len(repos) < 2 or len(paths) < 2:
+        return {}
+    groups = defaultdict(set)
+    for repo, pair in _bitbucket_targets(text):
+        if pair:
+            groups[repo].add(pair)
+    text = _URL.sub(" ", text)
+    labels = [m for m in _NAMED.finditer(text) if m[1].casefold().startswith(("repo", "репо"))]
+    for index, match in enumerate(labels):
+        stop = labels[index + 1].start() if index + 1 < len(labels) else len(text)
+        for path, n in _FILE.findall(text[match.end() : stop]):
+            groups[match[2].rstrip(".").removesuffix(".git")].add((path, int(n or 0)))
+    if set(groups) != set(repos) or not set(paths) <= set().union(*groups.values()):
+        return {}
+    return groups
 
 
 def _read_only(tool):
@@ -142,14 +211,24 @@ def _hit(node, owner=""):
         or _field(node, "repositorySlug")
         or _field(node, "repo")
     )
+    for obj in (meta, node):
+        nested = obj.get("repository")
+        if not repo and isinstance(nested, dict):
+            repo = repository_name(nested)
+        if not repo and any(k in obj for k in ("repoSlug", "repo_slug", "repository_slug")):
+            repo = repository_name(obj)
+        if repo and "/" not in repo:
+            repo = repository_name(dict(obj, slug=repo)) or repo
     label = _field(node, "label") or _field(node, "name")
     if node.get("type") == "Repository":
         repo = repo or label
-    if not repo and node.get("type") == "Service":
+    if not repo and node.get("type") in ("Service", "Repository"):
         for key in ("source", "ssh_url", "git_url", "sshCloneUrl", "clone_url"):
             if remote_url(meta.get(key)):
                 repo = slug(meta[key])
                 break
+    if remote_url(repo):
+        repo = slug(repo)
     if not SLUG.fullmatch(repo) or ".." in repo:
         repo = ""
     service = _field(node, "service_id") or _field(node, "serviceId") or _field(node, "service")
@@ -433,8 +512,7 @@ def slug(label):
 
 def _repository_terms(services, methods, symbols, paths):
     """Names for SCM metadata search. Do not construct a clone URL from them."""
-    for service in services:
-        yield service
+    yield from services
     names = [*(PurePosixPath(p).stem for p, _ in paths), *methods, *symbols]
     for symbol in names:
         for component in symbol.split("."):
@@ -450,112 +528,202 @@ def _repository_terms(services, methods, symbols, paths):
             yield component
 
 
-def _repository_matches(catalog, candidates, owned, keys, offer):
-    """A fuzzy match is usable only inside a single, unambiguous SCM lookup."""
+_PROJECT = ("projectkey", "project", "workspace", "organization", "owner")
+_REPOSITORY = (
+    "repositoryslug",
+    "reposlug",
+    "slug",
+    "repositoryname",
+    "reponame",
+    "repository",
+    "repo",
+)
+_SEARCH = (
+    "keyword",
+    "keywords",
+    "query",
+    "searchterm",
+    "searchtext",
+    "searchquery",
+    "search",
+    "name",
+    "filter",
+    "term",
+    "text",
+    "q",
+)
+
+
+def _similar(key, identifier):
+    return key.casefold() == identifier.casefold() or (
+        len(key) >= 3
+        and bool(
+            re.search(
+                r"(^|[-_.])" + re.escape(key.casefold()) + r"($|[-_.])", identifier.casefold()
+            )
+        )
+    )
+
+
+def _project_key(args):
+    return next(
+        (
+            v
+            for k, v in args.items()
+            if k.replace("_", "").casefold() in _PROJECT and isinstance(v, str)
+        ),
+        "",
+    )
+
+
+def _scm_keys(source, receipts, repo, fuzzy):
+    """A directory's identifiers are meaningful only on the server that returned them."""
+    project, _, name = repo.rpartition("/")
+    projects, names = {}, set()
+    for e in receipts:
+        if e["code"] or e["source"] != source:
+            continue
+        directory = e.get("scm_index") or {}
+        projects.update(directory.get("project", {}))
+        for label in directory.get("repository", {}):
+            owner, _, slug = label.rpartition("/")
+            owner = owner or _project_key(e["action"].get("arguments", {}))
+            if project and owner.casefold() != project.casefold():
+                continue
+            if owner and (slug.casefold() == name.casefold() or (fuzzy and _similar(name, slug))):
+                names.add((owner, slug))
+    exact = {(p, n) for p, n in names if n.casefold() == name.casefold()}
+    if len(exact or names) == 1:
+        return next(iter(exact or names))
+    if project:
+        return project, name
+    if len(projects) == 1:
+        return next(iter(projects)), name
+    relevant = [
+        p
+        for p, title in projects.items()
+        if _similar(p, name) or _similar(name, title.replace(" ", "-"))
+    ]
+    return (relevant[0] if len(relevant) == 1 else ""), name
+
+
+def _params(schema, pairs):
+    args = {}
+    props = schema.get("properties", {})
+    for k, value in pairs:
+        if k and value:
+            if not isinstance(props[k], dict) or props[k].get("type", "string") != "string":
+                return None
+            args[k] = value
+    if set(schema.get("required", [])) <= args.keys():
+        return args
+
+
+def repo_lookup(catalog, repo, sources=None, receipts=(), *, fuzzy=False):
+    """Read metadata in order: qualified repository, SCM search, scoped list, project discovery."""
+    for source, entry in catalog.items():
+        tools = entry.get("tools", {})
+        if not tools:
+            continue
+        provider = (sources or {}).get(source, {}).get("server", source)
+        project, name = _scm_keys(source, receipts, repo, fuzzy)
+        direct, searches, scoped, projects = [], [], [], []
+        needs_project = False
+        for tool, spec in tools.items():
+            kind = scm_tool(provider, tool)
+            if not kind or not _read_only(tool):
+                continue
+            schema = spec.get("schema", {})
+            project_arg = _parameter(schema, _PROJECT)
+            keyword = _parameter(schema, _REPOSITORY + _SEARCH)
+            job = {"source": source, "action": "call", "tool": tool}
+            if kind == "project":
+                if not project and words(tool) & {"list", "find", "search", "projects"}:
+                    args = _params(schema, [(keyword, name)])
+                    if args is not None:
+                        projects.append(dict(job, arguments=args))
+                continue
+            if project_arg and not project:
+                needs_project = True
+            # A list API without a search field can still yield an exact slug and SSH address.
+            if not keyword and not words(tool) & {"list", "repositories", "repos"}:
+                continue
+            args = _params(schema, [(project_arg, project), (keyword, name)])
+            if args is None:
+                continue
+            bucket = (
+                direct if keyword and project_arg and project else searches if keyword else scoped
+            )
+            bucket.append(dict(job, arguments=args))
+        yield from direct
+        yield from searches
+        yield from scoped
+        if needs_project:
+            yield from projects
+
+
+def _repository_matches(catalog, sources, candidates, receipts, keys, offer, priority):
+    """A fuzzy match is usable only inside one unambiguous metadata lookup."""
     for pos, key in enumerate(keys[:3]):
-        for raw in repo_lookup(catalog, key):
+        for raw in repo_lookup(catalog, key, sources, receipts, fuzzy=True):
             requested = {k: v for k, v in raw.items() if k != "source"}
             receipt = next(
                 (
                     e
-                    for e in owned
+                    for e in receipts
                     if not e["code"] and e["source"] == raw["source"] and e["action"] == requested
                 ),
                 None,
             )
             if not receipt:
-                offer(39 - pos, raw, None, "поиск репозитория по подсказке " + key)
+                offer(priority - pos, raw, None, "поиск репозитория по подсказке " + key)
                 continue
             viable = set(receipt.get("repositories", [])) & candidates.keys()
-            matching = set()
-            for name in viable:
-                identifier = slug(candidates[name].get("url", ""))
-                if key.casefold() == identifier or (
-                    len(key) >= 3
-                    and re.search(
-                        r"(^|[-_.])" + re.escape(key.casefold()) + r"($|[-_.])", identifier
-                    )
-                ):
-                    matching.add(name)
-            if len(matching) == 1:
-                return matching
+            matches = {
+                name for name in viable if _similar(key, slug(candidates[name].get("url", "")))
+            }
+            exact = {
+                name for name in matches if key.casefold() == slug(candidates[name].get("url", ""))
+            }
+            if len(exact or matches) == 1:
+                return exact or matches
     return set()
 
 
-def repo_lookup(catalog, repo):
-    """Only use advertised read metadata tools whose required arguments are known."""
-    project, _, name = repo.rpartition("/")
-    for source, entry in catalog.items():
-        for tool, spec in entry.get("tools", {}).items():
-            tokens = words(tool)
-            if not (words(source) | tokens) & {
-                "bitbucket",
-                "scm",
-                "git",
-                "repository",
-                "repositories",
-                "repos",
-                "repo",
-            }:
-                continue
-            if not tokens & {"repository", "repositories", "repos", "repo"} or tokens & {
-                "file",
-                "files",
-                "content",
-                "source",
-                "branch",
-                "branches",
-                "commits",
-                "pull",
-            }:
-                continue
-            if not _read_only(tool):
-                continue
-            schema = spec["schema"]
-            props = schema.get("properties", {})
-            keyword = _parameter(
-                schema,
-                (
-                    "repositoryslug",
-                    "reposlug",
-                    "slug",
-                    "repositoryname",
-                    "reponame",
-                    "repository",
-                    "repo",
-                    "keyword",
-                    "keywords",
-                    "query",
-                    "searchterm",
-                    "searchtext",
-                    "searchquery",
-                    "search",
-                    "name",
-                    "filter",
-                    "term",
-                    "text",
-                    "q",
-                ),
-            )
-            if (
-                not keyword
-                or not isinstance(props[keyword], dict)
-                or props[keyword].get("type", "string") != "string"
-            ):
-                continue
-            args = {keyword: name.removesuffix(".git")}
-            if project:
-                key = _parameter(
-                    schema, ("projectkey", "project", "workspace", "organization", "owner")
-                )
-                if (
-                    key
-                    and isinstance(props[key], dict)
-                    and props[key].get("type", "string") == "string"
-                ):
-                    args[key] = project
-            if set(schema.get("required", [])) <= args.keys():
-                yield {"source": source, "action": "call", "tool": tool, "arguments": args}
+# Search aliases are local code vocabulary, not observations about this incident.
+_DOMAIN = (
+    (r"плат[её]ж|оплат", "payment"),
+    (r"списа|дебет", "charge debit"),
+    (r"двойн|дважды|дубл|повтор|идемпот", "duplicate idempotency retry"),
+    (r"проводк|зачисл", "posting ledger"),
+    (r"кредит|займ", "loan credit"),
+    (r"погаш", "repayment"),
+    (r"процент|ставк", "interest rate"),
+    (r"график", "schedule"),
+    (r"штраф|пени|просроч", "penalty overdue"),
+    (r"комисси", "fee commission"),
+    (r"лимит", "limit"),
+    (r"баланс|остат", "balance"),
+    (r"сч[её]т", "account"),
+    (r"возврат|сторн|отмен", "refund reversal"),
+    (r"подписк", "subscription"),
+    (r"событи|очеред|публикац", "event outbox"),
+    (r"перевод", "transfer"),
+    (r"договор", "contract"),
+    (r"статус|завис", "status pending"),
+    (r"отказ|отклон", "reject decline"),
+)
+
+
+def _code_queries(text, initial):
+    aliases = [eng for pattern, eng in _DOMAIN if re.search(r"\b(?:" + pattern + ")", text, re.I)]
+    return list(
+        dict.fromkeys(
+            v
+            for v in (" ".join(aliases[:6]), initial.strip()[:240], "handler service process")
+            if v
+        )
+    )
 
 
 def _parameter(schema, names):
@@ -670,6 +838,20 @@ def _links(text, fallback):
                 yield line[m.start() : m.start() + len(name)], "поиск вызывающего кода"
 
 
+_SUPPORT_PATH = re.compile(
+    r"(?i:(?:^|/)(?:tests?|testfixtures|fixtures?|mocks?|stubs?|fakes?)(?:/|[._-]))"
+    r"|(?:^|/)(?:Test|Mock|Stub|Fake|Fixture)[A-Z][^/]*\."
+    r"|(?:^|/)[^/]*(?:Test(?:Case|s)?|Mock|Stub|Fixture|Fake)\."
+)
+_PYTHON_IMPORT = re.compile(r"^\s*from\s+([a-zA-Z_]\w*(?:\.\w+)*)\s+import\s+([a-zA-Z_]\w*)\b")
+
+
+def _support_path(path):
+    """Test helpers can point at the implementation, but cannot stand in for it."""
+    name = PurePosixPath(path).stem
+    return bool(_SUPPORT_PATH.search(path) or name.endswith(("_test", "_stub", "_mock")))
+
+
 def _follow(owned, reads, keywords, offer, fallback, paths=()):
     visited = defaultdict(set)
     for e in reads:
@@ -686,20 +868,56 @@ def _follow(owned, reads, keywords, offer, fallback, paths=()):
         raw = {"source": e["source"], "action": "read"}
         if revision:
             raw["revision"] = revision
-        for path, number, line in _ROW.findall(e["out"]):
+        rows = _ROW.findall(e["out"])
+        if paths:
+            rows.sort(key=lambda row: not any(("/" + row[0]).endswith("/" + p) for p, _ in paths))
+        for path, number, line in rows:
             if not code_path(path):
                 continue
             if int(number) in visited[e["source"], revision, path]:
                 continue
-            if reads:
-                query = action["query"].rsplit(".", 1)[-1].casefold()
+            same_source = any(row["source"] == e["source"] for row in reads)
+            named = any(("/" + path).endswith("/" + p) for p, _ in paths)
+            if not named and path.endswith(".py") and (imp := _PYTHON_IMPORT.match(line)):
+                module, symbol = imp.groups()
+                filename = module.replace(".", "/") + ".py"
+                if (
+                    len(filename) + len(symbol) < 240
+                    and not _support_path(filename)
+                    and terms(module + " " + symbol) & terms(action["query"])
+                    and not any(
+                        row["source"] == e["source"]
+                        and ("/" + read_target(row)).endswith("/" + filename)
+                        for row in reads
+                    )
+                ):
+                    search = dict(raw, action="search", query=filename + "#" + symbol)
+                    offer(144, search, e, "найти реализацию импортированного обработчика")
+                continue
+            if not named and _support_path(path):
+                continue
+            if same_source and not named:
+                query = action["query"].rsplit("#", 1)[-1].rsplit(".", 1)[-1].casefold()
                 if query not in line.casefold() or line.lstrip().startswith(("//", "#", "*")):
                     continue
-                if re.search(r"(?:^|/)tests?/|Test\.", path):
-                    continue
-            target = next((n for p, n in paths if ("/" + path).endswith("/" + p)), 0)
+            target = next(
+                (
+                    n
+                    for p, n in paths
+                    if ("/" + path).endswith("/" + p)
+                    and n not in visited[e["source"], revision, path]
+                ),
+                0,
+            )
+            if named and not target and visited[e["source"], revision, path]:
+                continue
             read = dict(raw, path=path, line=max(1, (target or int(number)) - 4))
-            if offer(155 if not reads else 88, read, e, "строка из поиска в исходниках"):
+            if offer(
+                155 if named or (not same_source and not paths) else 88,
+                read,
+                e,
+                "строка из поиска в исходниках",
+            ):
                 break
     for e in reversed(reads):
         if not e.get("git"):
@@ -710,6 +928,8 @@ def _follow(owned, reads, keywords, offer, fallback, paths=()):
             relation, signature = link["kind"], link["signature"]
             path, number = link["path"], link["line"]
             if not code_path(path) or not path.endswith(".java"):
+                continue
+            if _support_path(path) and not any(("/" + path).endswith("/" + p) for p, _ in paths):
                 continue
             resolved.add(signature.split("#")[-1].partition("(")[0])
             if number in visited[e["source"], revision, path]:
@@ -779,26 +999,137 @@ def _linked_graph(evidence, keywords):
             yield row, hit
 
 
-def next_step(catalog, sources, evidence, q, initial, *, fallback):
+def _request(q):
+    # Memory hints are search suggestions. They cannot impose an extra checkout or file.
+    prompt = q.get("code_hints") or ""
+    quote = q.get("quote", "")
+    return prompt if quote in prompt else prompt + "\n" + quote
+
+
+def _aliases(name, src, catalog):
+    aliases = {slug(src.get("url", ""))}
+    if "evidence" not in catalog.get(name, {}):
+        aliases.update({slug(name), slug(src.get("description", ""))})
+    return aliases - {""}
+
+
+def _project_matches(repo, src):
+    project, _, name = repo.rpartition("/")
+    if not project:
+        return True
+    address = src.get("url", "").rstrip("/").replace(":", "/")
+    return (
+        ("/" + address)
+        .casefold()
+        .removesuffix(".git")
+        .endswith("/" + project.casefold() + "/" + slug(name))
+    )
+
+
+def _requested_repo(repo, name, sources, catalog, bitbucket):
+    src = sources.get(name, {})
+    # A harness folder with the same basename is not proof of Bitbucket identity.
+    if (name in {"workspace", "current-worktree"} or src.get("local_project")) and (
+        bitbucket or "/" in repo
+    ):
+        if not remote_url(src.get("url")) and repo != name:
+            return False
+    return slug(repo) in _aliases(name, src, catalog) and _project_matches(repo, src)
+
+
+def _repo_read(repo, row, sources, catalog, bitbucket):
+    if not repo:
+        return True
+    ref = row.get("code_ref")
+    if ref:
+        actual = ref.get("repository", "")
+        if "/" not in actual and (project := _project_key(row["action"].get("arguments", {}))):
+            actual = project + "/" + actual
+        return slug(repo) == slug(actual) and _project_matches(repo, {"url": actual})
+    return _requested_repo(repo, row["source"], sources, catalog, bitbucket)
+
+
+def _covers(row, path, line):
+    start = row["action"].get("line") or (row.get("code_ref") or {}).get("line") or 1
+    actual = read_target(row)
+    if not ("/" + actual).endswith("/" + path):
+        return False
+    if not line:
+        return True
+    numbers = {int(n) for p, n, _ in _ROW.findall(row["out"]) if p == actual}
+    return line in numbers if numbers else start <= line < start + 40
+
+
+def pending_targets(catalog, sources, evidence, q):
+    """What explicit repository/file requests still have no source read in this question?"""
+    text = _request(q)
+    _, repos, _, paths = _targets(text)
+    bindings = _repo_paths(text, repos, paths)
+    bitbucket = bool(re.search(r"\b(?:bitbucket|битбакет)", text, re.I))
+    reads = [row for row in evidence if row["owner"] == q["id"] and read_target(row)]
+    missing = []
+    if (checkout := q.get("requested_checkout")) and not any(
+        e["source"] == checkout and e.get("git") for e in reads
+    ):
+        missing.append(checkout)
+    scoped = {}
+    for repo in repos or [""]:
+        scoped[repo] = [e for e in reads if _repo_read(repo, e, sources, catalog, bitbucket)]
+        if repo and not scoped[repo]:
+            missing.append(repo)
+    for path, line in paths:
+        owners = [r for r in scoped if not bindings or (path, line) in bindings[r]]
+        if not any(_covers(e, path, line) for r in owners for e in scoped[r]):
+            label = path + (":" + str(line) if line else "")
+            if bindings:
+                label = ", ".join(owners) + " · " + label
+            missing.append(label)
+    return list(dict.fromkeys(missing))
+
+
+def next_step(catalog, sources, evidence, q, initial, *, fallback, permitted=None, ssh_base=None):
     """Best untried action from current receipts, subject to coordinator budgets."""
     owned = [e for e in evidence if e["owner"] == q["id"]]
     seen = {(e["source"], dump(e["action"])) for e in evidence}
     reads = [e for e in owned if read_target(e)]
-    tips = " ".join(q.get("hints", []))
-    text = tips + " " + q["quote"] + " " + (q.get("code_hints") or "")
+    text = _request(q)
     services, repos, methods, paths = _targets(text)
+    bindings = _repo_paths(text, repos, paths)
+    bitbucket = bool(re.search(r"\b(?:bitbucket|битбакет)", text, re.I))
+    checkout = q.get("requested_checkout")
+    if repos:
+        reads = [
+            e
+            for e in reads
+            if e["source"] == checkout
+            or any(_repo_read(r, e, sources, catalog, bitbucket) for r in repos)
+        ]
+    text = _URL.sub(" ", " ".join([text, *q.get("hints", [])]))
     symbols = list(dict.fromkeys(SYMBOL.findall(text)))
     initial = initial or ""
     keywords = terms(text + " " + initial)
+    required = q.get("code_required", False)
+    domain_queries = _code_queries(text, initial)
     options = {}
 
     def offer(priority, raw, receipt, reason):
         source = raw["source"]
-        if source not in catalog or (
-            raw["action"] == "call" and sources.get(source, {}).get("auto_reads") is False
+        if source not in catalog or sources.get(source, {}).get("auto_reads") is False:
+            return False
+        src = sources.get(source, {})
+        if (
+            repos
+            and source != checkout
+            and src.get("kind") == "git"
+            and not any(
+                _requested_repo(repo, source, sources, catalog, bitbucket) for repo in repos
+            )
         ):
             return False
-        key = (source, dump({k: v for k, v in raw.items() if k != "source"}))
+        job = {k: v for k, v in raw.items() if k != "source"}
+        if permitted and not permitted(source, job):
+            return False
+        key = (source, dump(job))
         if key in seen:
             return False
         if key not in options or priority > options[key][0]:
@@ -878,42 +1209,75 @@ def next_step(catalog, sources, evidence, q, initial, *, fallback):
             re.I,
         )
     }
-    candidates = {
-        k: v for k, v in sources.items() if v["kind"] == "git" and k in catalog and k not in failed
-    }
+    candidates = {}
+    for name, src in sources.items():
+        if (
+            src["kind"] != "git"
+            or name not in catalog
+            or name in failed
+            or src.get("auto_reads") is False
+        ):
+            continue
+        # An unusable HTTPS location in the graph must not mask Bitbucket's SSH metadata.
+        if "evidence" in catalog[name] and "version" not in catalog[name]:
+            try:
+                if not ssh_url(src.get("url", ""), ssh_base):
+                    continue
+            except ValueError:
+                continue
+        candidates[name] = src
     indexed = defaultdict(list)
     for name, src in candidates.items():
-        for alias in {slug(name), slug(src.get("description", "")), slug(src.get("url", ""))}:
+        for alias in _aliases(name, src, catalog):
             indexed[alias].append(name)
 
     def matching(repo):
-        project, _, name = repo.rpartition("/")
-        result = []
-        for key in indexed[slug(name)]:
-            address = candidates[key].get("url", "").rstrip("/").replace(":", "/")
-            if project and not ("/" + address).casefold().endswith(
-                ("/" + project + "/" + name).casefold()
-                + (".git" if address.endswith(".git") else "")
-            ):
+        result = {}
+        for key in indexed[slug(repo)]:
+            src = candidates[key]
+            if not _project_matches(repo, src):
                 continue
-            result.append(key)
-        return result
+            url = src.get("url", "")
+            # Repeated discovery of the same transport is not a second repository.
+            # Keep different hosts, ports and projects distinct.
+            try:
+                address = ssh_url(url, ssh_base) or url
+            except ValueError:
+                address = url
+            priority = (
+                "version" in catalog[key],
+                "evidence" not in catalog[key],
+                not url.startswith("https://"),
+            )
+            address = address or key
+            if address not in result or result[address][0] < priority:
+                result[address] = priority, key
+        return [key for _, key in result.values()]
 
-    if not reads:
+    configured = [k for k in candidates if "evidence" not in catalog[k]]
+    read_sources = {e["source"] for e in reads}
+    if not reads or repos or paths or (checkout and checkout not in read_sources):
         # A supplied slug is a lookup key, never a clone address. Resolve it
         # against configured projects or typed SCM metadata before touching Git.
         targets = set()
+        scoped_paths = defaultdict(set)
         for repo in repos:
-            matched = matching(repo)
+            matched = [
+                name
+                for name in matching(repo)
+                if _requested_repo(repo, name, sources, catalog, bitbucket)
+            ]
             if not matched:
-                for raw in repo_lookup(catalog, repo):
-                    offer(111, raw, None, "метаданные репозитория из запроса " + repo)
+                for raw in repo_lookup(catalog, repo, sources, evidence):
+                    offer(132, raw, None, "метаданные репозитория из запроса " + repo)
             if len(matched) == 1:
                 targets.update(matched)
+                if bindings:
+                    scoped_paths[matched[0]].update(bindings[repo])
         if not repos:
             for name in candidates:
                 src = candidates[name]
-                aliases = {slug(name), slug(src.get("url", "")), slug(src.get("description", ""))}
+                aliases = _aliases(name, src, catalog)
                 if any(
                     alias
                     and len(matching(alias)) == 1
@@ -931,14 +1295,61 @@ def next_step(catalog, sources, evidence, q, initial, *, fallback):
                     for alias in aliases
                 ):
                     targets.add(name)
-            configured = [k for k in candidates if "evidence" not in catalog[k]]
-            if not targets and len(configured) == 1 and (paths or methods or symbols):
+            graph_repos = any(h.get("repository") and not h.get("cost") for _, h in graph)
+            if not targets and not graph_repos:
+                graph_services = [
+                    h["service"]
+                    for _, h in graph
+                    if not h.get("cost")
+                    and h.get("service")
+                    and SLUG.fullmatch(h["service"])
+                    and ".." not in h["service"]
+                ]
+                keys = list(
+                    dict.fromkeys(
+                        _repository_terms(services or graph_services, methods, symbols, paths)
+                    )
+                )
+                if required and not keys and not configured and not graph:
+                    keys = [
+                        v.split()[0]
+                        for k, v in _DOMAIN
+                        if re.search(r"\b(?:" + k + ")", text, re.I)
+                    ]
+                targets.update(
+                    _repository_matches(
+                        catalog,
+                        sources,
+                        candidates,
+                        evidence,
+                        keys,
+                        offer,
+                        108 if services else 39,
+                    )
+                )
+            if (
+                not targets
+                and len(configured) == 1
+                and not graph_repos
+                and (paths or methods or symbols)
+            ):
                 targets.add(configured[0])
-            if not targets and not any(h.get("repository") for _, h in graph):
-                keys = list(dict.fromkeys(_repository_terms(services, methods, symbols, paths)))
-                targets.update(_repository_matches(catalog, candidates, owned, keys, offer))
-        for name in sorted(targets):
-            for path, number in paths:
+            if not targets and paths:
+                for _, hit in graph:
+                    if hit.get("repository") and len(found := matching(hit["repository"])) == 1:
+                        targets.update(found)
+                if not targets and not graph_repos:
+                    targets.update(configured)
+        if checkout in configured and checkout not in read_sources:
+            targets.add(checkout)
+        for name in sorted(targets, key=lambda n: (n in read_sources, n == checkout, n)):
+            pending = [
+                (p, n)
+                for p, n in paths
+                if (not bindings or (p, n) in scoped_paths[name])
+                and not any(e["source"] == name and _covers(e, p, n) for e in reads)
+            ]
+            for path, number in pending:
                 if "/" in path and (number or not methods):
                     offer(
                         148,
@@ -953,16 +1364,34 @@ def next_step(catalog, sources, evidence, q, initial, *, fallback):
                     None,
                     "найти указанный файл в исходниках",
                 )
+            if name in read_sources:
+                continue
             queries = (
-                methods or [s for s in symbols if s not in services] or [initial or q["quote"]]
+                methods
+                or [s for s in symbols if s not in services]
+                or (domain_queries if required else [initial or q["quote"]])
             )
-            for query in queries[:3]:
+            for index, query in enumerate(queries[:3]):
                 if query:
                     offer(
-                        124 if methods or repos else 85,
+                        (
+                            124
+                            if methods or repos or name == checkout or name not in configured
+                            else 85
+                        )
+                        - index,
                         dict(source=name, action="search", query=query[:240]),
                         None,
                         "найти указанный символ в исходниках",
+                    )
+        if required and not repos and not reads:
+            for index, query in enumerate(domain_queries):
+                for name in sorted(configured, key=lambda n: -len(terms(n) & terms(query))):
+                    offer(
+                        (112 if not graph and not services and not targets else 37) - index * 10,
+                        dict(source=name, action="search", query=query),
+                        None,
+                        "поиск реализации по предмету жалобы",
                     )
     opened = {
         (e["source"], service_for(e, {}))
@@ -1020,13 +1449,18 @@ def next_step(catalog, sources, evidence, q, initial, *, fallback):
             continue
         if reads and not ((fallback or focused) and hit.get("file") and relevance > 0):
             continue
+        if repos and not any(slug(r) == slug(repo) for r in repos):
+            continue
         matches = matching(repo)
         if not matches:
             if repo not in lookups:
-                lookups[repo] = list(repo_lookup(catalog, repo))
+                lookups[repo] = list(repo_lookup(catalog, repo, sources, evidence))
             for raw in lookups[repo]:
                 offer(
-                    (64 if active else 49) + score, raw, e, reason + ", найти репозиторий " + repo
+                    (100 if hit.get("file") else 64 if active else 49) + score,
+                    raw,
+                    e,
+                    reason + ", найти репозиторий " + repo,
                 )
         if len(matches) != 1:
             continue
@@ -1052,17 +1486,16 @@ def next_step(catalog, sources, evidence, q, initial, *, fallback):
         elif not reads:
             hints = [v for v in labels[source, service][:4] if slug(v) != slug(repo)]
             keys = " ".join(dict.fromkeys([*symbols, *hints[:3], initial]))[:240].strip()
-            if keys:
-                raw = {"source": name, "action": "search", "query": keys}
-                offer(66 + score, raw, e, reason + ", найти реализацию в коде")
+            for position, query in enumerate([keys, *(domain_queries if required else [])]):
+                if query:
+                    raw = {"source": name, "action": "search", "query": query}
+                    offer(66 + score - position * 10, raw, e, reason + ", найти реализацию в коде")
 
-    if fallback and not reads and not repos:
-        configured = [k for k in candidates if "evidence" not in catalog[k]]
-        if len(configured) == 1:
-            keys = " ".join(dict.fromkeys([*symbols, initial]))[:240].strip()
-            if keys:
-                raw = {"source": configured[0], "action": "search", "query": keys}
-                offer(10, raw, None, "поиск в явно настроенном репозитории")
+    if fallback and not reads and not repos and len(configured) == 1:
+        keys = " ".join(dict.fromkeys([*symbols, initial]))[:240].strip()
+        if keys:
+            raw = {"source": configured[0], "action": "search", "query": keys}
+            offer(10, raw, None, "поиск в явно настроенном репозитории")
     if options:
         return max(options.values(), key=lambda option: option[0])[1]
     return None

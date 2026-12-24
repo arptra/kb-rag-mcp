@@ -315,6 +315,7 @@ def config(path=None, repo=None):
     for k in ("speculation", "memory", "active_experiments"):
         if not isinstance(cfg.setdefault(k, True), bool):
             raise ValueError(f"{k}: требуется true или false")
+    cfg["_check_origin"] = "профиль" if "checks_per_question" in cfg else "по умолчанию"
     for k, default, maximum in (
         ("rounds", 18, 40),
         ("workers", 3, 32),

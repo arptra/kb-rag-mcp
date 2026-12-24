@@ -71,6 +71,13 @@ class CodeSearch:
         self.candidates = []
         self.literal = query.casefold().strip()
         self.fallback = []
+        # A walk probes a single exact symbol. Preserve matching calls in the
+        # per-file heap even when comments or shared word stems dominate BM25.
+        self.callable = (
+            re.compile(r"(?<!\w)" + re.escape(query) + r"\s*\(")
+            if re.fullmatch(r"[a-zA-Z_]\w{2,99}", query)
+            else None
+        )
 
     def accepts(self, path):
         return not self.filename or ("/" + path).endswith("/" + self.filename)
@@ -102,6 +109,8 @@ class CodeSearch:
             )
             if line.lstrip().startswith(("//", "#", "*", "import ", "package ")):
                 quality *= 0.25
+            elif self.callable and self.callable.search(line[:480]):
+                quality += 9
             if len(rows) < 6 or quality > rows[0][0]:
                 heapq.heappush(rows, (quality, -number, f"{path}:{number}: {clean(line[:480])}"))
                 if len(rows) > 6:

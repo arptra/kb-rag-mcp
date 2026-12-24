@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import re
 import time
@@ -11,6 +12,8 @@ from . import (
     active,
     boundary,
     branches,
+    code_request,
+    code_walk,
     counterfactual,
     diagnosis,
     experiments,
@@ -104,12 +107,18 @@ class Coordinator:
         self.discovering = {}
         self.experience = []
         self.key_needed = None
+        self.waiting_repos = {}
+        self.code_focus = False
 
     async def model(self, qid, role, tag, payload):
         if self.c.get("cli_unavailable"):
             return dict(code=127, out="", error="CLI модели не запущен", id="")
         if self.production:
             payload = dict(payload, production_case=True)
+        if self.c.get("code_cursor"):
+            tag += "-direction-" + str(self.c.get("code_cursor"))
+        if self.c.get("key_attempt"):
+            tag += "-key-" + str(self.c.get("key_attempt"))
         return await self.c.attempt(
             qid,
             tag,
@@ -266,7 +275,7 @@ class Coordinator:
                         return
             if not entry["tools"]:
                 self.reasons[name] = "Сервер не объявил доступных инструментов чтения"
-            if not s.get("auto_reads", True):
+            if self.code_focus or not s.get("auto_reads", True):
                 return
             if s.get("tool"):
                 if stand.category(s, s["tool"]) not in {"kb", "graph"}:
@@ -281,7 +290,12 @@ class Coordinator:
                     kb = seed_call(s["server"], {"kb_search": entry["tools"]["kb_search"]}, initial)
                     if kb:
                         await self.action("*", "kb-index-" + name, name, kb)
-        elif kind in KB and s.get("role") != "history" and s.get("auto_reads", True):
+        elif (
+            not self.code_focus
+            and kind in KB
+            and s.get("role") != "history"
+            and s.get("auto_reads", True)
+        ):
             r = await self.action(
                 "*", "index-" + name, name, {"action": "search", "query": initial}
             )
@@ -345,10 +359,14 @@ class Coordinator:
                 if address:
                     label = self.catalog[name].get("description") or name
                     key = transport_key(self.c, address)
-                    if not key or self.key_needed:
+                    if not key or name in self.waiting_repos:
+                        self.waiting_repos[name] = label
+                        self.reasons[name] = "Нужен SSH-ключ Bitbucket"
                         raise KeyRequired(label)
                     transport = dict(source, url=address, ssh_key=key)
                     tag += "-" + str(self.c.get("key_attempt", 0))
+                if self.c.get("code_cursor") and name in self.reasons:
+                    tag += "-request-" + str(self.c.get("code_cursor"))
                 result = await self.action("*", tag, name, {"action": "clone"}, transport=transport)
                 self.checkout_result(name, result)
                 if address and not result["code"]:
@@ -363,7 +381,7 @@ class Coordinator:
                     )
                 ):
                     record_key(self.c, address, key, False)
-                    self.key_needed = label
+                    self.waiting_repos[name] = label
                     raise KeyRequired(label)
                 if result["code"]:
                     raise ValueError(f"{name}: {self.reasons[name]}")
@@ -465,9 +483,13 @@ class Coordinator:
             if self.adaptive:
                 # A terse split often drops the requested symbol and tool on the next line.
                 # Never attach the other questions' IDs or use hints as primary evidence.
-                text = ticket if len(questions) == 1 else q["quote"]
-                hint = self.c.get("operator_prompt", "")
-                q["code_hints"] = (text + "\n" + hint).strip()
+                code_request.direct(
+                    q,
+                    ticket,
+                    self.c.get("operator_prompt", ""),
+                    single=len(questions) == 1,
+                    checkout=self.c.get("requested_checkout"),
+                )
             self.c.save(q)
             self.c.event(q["id"], q["quote"][:200])
         self.c.put(
@@ -516,6 +538,7 @@ class Coordinator:
                         version=r["version"],
                         owner=row["q"],
                         repositories=list(r.get("repositories", {})),
+                        scm_index=r.get("scm_index", {}),
                         code_ref=r.get("code_ref"),
                         java_links=r.get("java_links", []),
                         java_status=r.get("java_status", ""),
@@ -527,8 +550,23 @@ class Coordinator:
     def context(self, q):
         evidence = self.evidence(q)
         initial, recent, pinned = search_policy.context_window(evidence, q)
+        review = {}
+        if q.get("code_required"):
+            reads = code_request.inspect(self, q, evidence)
+            review = {
+                "code_review": {
+                    "task": "Сопоставь точки входа, вызовы и одноимённые реализации. Укажи, почему выбран этот путь, чем исключены альтернативы и каким наблюдением или тестом его можно опровергнуть. Непроверенная ветка не доказывает причину.",
+                    "directions": q.get("code_directions", [])[-3:],
+                    "locations": q["code_reads"],
+                    "alternatives": q["code_alternatives"],
+                    "missing": q["code_gap"],
+                    "clone_errors": q["code_failures"],
+                    "fragments": [{"id": e["id"], "out": e["out"][:850]} for e in reads[-8:]],
+                }
+            }
         guards = branches.mine(evidence, q["id"])
         return {
+            **review,
             "question": {
                 k: q[k]
                 for k in (
@@ -708,6 +746,18 @@ class Coordinator:
         """Check evidence provenance and precommitted predictions before requesting semantic review."""
         if not isinstance(d, dict):
             raise ValueError("нет структуры вывода")
+        if q.get("code_required"):
+            reads = code_request.inspect(self, q, self.evidence(q))
+            if q["code_gap"]:
+                raise ValueError(q["code_gap"])
+            if d.get("kind") == "rule":
+                raise ValueError("Нужно проверить путь выполнения по исходникам")
+            if d.get("kind") != "attempts" and (
+                not isinstance(d.get("code"), dict)
+                or d["code"].get("id") not in {e["id"] for e in reads}
+            ):
+                raise ValueError("Нужна ссылка на фактически прочитанный исходник этого вопроса")
+            code_request.check_selection(q, d)
         if d.get("kind") == "attempts":
             parts = d.get("attempts")
             if (
@@ -1107,7 +1157,7 @@ class Coordinator:
                 observed.add(marker)
                 if r["code"]:
                     q["notes"].append(f"{r['id']}: {r['error']}; сменить источник, версии открыты")
-        if waiting:
+        if waiting and not q.get("code_required"):
             raise waiting
         return found
 
@@ -1254,10 +1304,14 @@ class Coordinator:
 
     async def navigate(self, q, *, fallback=False):
         """Advance dependent reads without waiting for the planner to delegate them."""
-        if self.legacy or (q["goal"] == "rule" and not fallback):
+        if self.legacy or q.get("skip_code") or (q["goal"] == "rule" and not fallback):
             return False
         progress = False
-        for step in range(8):
+        required = q.get("code_required")
+        blocked = set()
+        for step in range(self.cfg["checks_per_question"] + len(self.sources) if required else 8):
+            if required and code_request.pending(self.c):
+                break
             evidence = self.evidence(q)
             owned = [e for e in evidence if e["owner"] == q["id"]]
             if len(owned) >= self.cfg["checks_per_question"] or time.time() >= self.c.deadline:
@@ -1267,21 +1321,56 @@ class Coordinator:
             measured = (q.get("active") or {}).get("design_source") == "fixture" and any(
                 t.get("supported") for t in q["active"].get("trials", [])
             )
-            raw = (
-                active.revision_read(q, owned)
-                or active.coverage_read(q, owned)
-                or (
-                    not measured
-                    and routing.next_step(
-                        self.catalog,
+            catalog = {
+                k: v
+                for k, v in self.catalog.items()
+                if k not in blocked and k not in self.waiting_repos
+            }
+            if q.get("code_directions"):
+                # A new operator request can retry a prior transport failure exactly once.
+                evidence = [
+                    e
+                    for e in evidence
+                    if not (
+                        e["code"]
+                        and e["action"]["action"] == "clone"
+                        and e["source"] not in blocked
+                    )
+                ]
+            raw = active.revision_read(q, owned) or active.coverage_read(q, owned)
+            if not raw and (required or not measured):
+                # Resolve the requested repository and file first. A walk in a different
+                # project cannot complete that obligation, even for a homonymous method.
+                targeted = required and routing.pending_targets(catalog, self.sources, evidence, q)
+                if required and not targeted:
+                    raw = code_walk.next_step(
+                        catalog,
+                        self.sources,
+                        evidence,
+                        q,
+                        fallback=fallback,
+                        permitted=self.permitted,
+                    )
+                if not raw:
+                    raw = routing.next_step(
+                        catalog,
                         self.sources,
                         evidence,
                         q,
                         self.c.get("initial_query"),
                         fallback=fallback,
+                        permitted=self.permitted,
+                        ssh_base=self.cfg.get("ssh_base"),
                     )
-                )
-            )
+                if not raw and targeted:
+                    raw = code_walk.next_step(
+                        catalog,
+                        self.sources,
+                        evidence,
+                        q,
+                        fallback=fallback,
+                        permitted=self.permitted,
+                    )
             if not raw:
                 break
             if step == 0:
@@ -1300,18 +1389,23 @@ class Coordinator:
             )
             current = [e for e in self.evidence(q) if e["owner"] == q["id"]]
             if len(current) == len(owned):
+                if required and raw["source"] not in blocked:
+                    blocked.add(raw["source"])
+                    continue
                 break
             progress |= found
             e = current[-1]
             if found and (routing.read_target(e) or e.get("graph_hits") or e["repositories"]):
                 self.pin(q, {"pin": [e["id"]]})
-            if routing.read_target(e):
+            if routing.read_target(e) and not required:
                 break
         return progress
 
     def code_status(self, q):
         evidence = self.evidence(q)
         reads = [e for e in evidence if e["owner"] == q["id"] and routing.read_target(e)]
+        if q.get("code_required"):
+            code_request.inspect(self, q, evidence)
         if reads:
             e = reads[-1]
             start = f":{e['action']['line']}" if "line" in e["action"] else ""
@@ -1362,14 +1456,42 @@ class Coordinator:
         if q["status"] != "открыт":
             return
         try:
-            await self.recall(q)
-            await self.rounds(q)
+            co = self
+            if q.get("code_directions"):
+                co = copy.copy(self)
+                co.cfg = dict(
+                    self.cfg,
+                    checks_per_question=self.cfg["checks_per_question"] + q.get("code_offset", 0),
+                    rounds=self.cfg["rounds"] + q.get("round_offset", 0),
+                )
+            if (
+                self.adaptive
+                and self.production
+                and not q.get("skip_code")
+                and q["goal"] == "incident"
+                and any(
+                    s.get("auto_reads", True)
+                    and (
+                        s["kind"] == "git"
+                        or any(
+                            stand.category(s, tool) == "code"
+                            for tool in self.catalog.get(name, {}).get("tools", {})
+                        )
+                    )
+                    for name, s in self.sources.items()
+                )
+            ):
+                q["code_required"] = True
+            await co.recall(q)
+            await co.rounds(q)
         except KeyRequired as exc:
             self.key_needed = str(exc)
             self.c.save(q)
 
     async def rounds(self, q):
         while q["round"] < self.cfg["rounds"] and time.time() < self.c.deadline:
+            if getattr(self, "adaptive", False) and code_request.pending(self.c):
+                return
             n = q["round"]
             guided = getattr(self, "guided", False) and q["goal"] == "incident"
             if guided:
@@ -1377,9 +1499,17 @@ class Coordinator:
             try:
                 advanced = False
                 adaptive = getattr(self, "adaptive", False)
+                if q.get("code_required"):
+                    advanced |= await self.navigate(q)
                 if getattr(self, "production", False) and q["goal"] == "incident":
                     advanced |= await local_history.collect(self, q)
-                    if n == 0:
+                    if n == 0 and (
+                        not q.get("code_directed")
+                        or re.search(
+                            r"(?i)\b(?:схем\w*|таблиц\w*|структур\w*|schema|foreign.key|ddl|бд)\b",
+                            q["code_hints"],
+                        )
+                    ):
                         advanced |= await metadata.collect(self, q)
                         advanced |= await metadata.fallback(self, q)
                     if guided:
@@ -1393,6 +1523,8 @@ class Coordinator:
                 # Preserve independent audit/DB results even when the checkout must wait.
                 await self.specialists(q)
                 raise
+            if adaptive and code_request.pending(self.c):
+                return
             proactive = self.active and q["goal"] == "incident"
             deferred = [] if proactive else None
             advanced |= await self.specialists(q, deferred=deferred)
@@ -1414,6 +1546,8 @@ class Coordinator:
                 self.update_flow(q)
             ctx = self.context(q)
             plan = await self.model(q["id"], "plan", f"plan-{n}", ctx)
+            if adaptive and code_request.pending(self.c):
+                return
             reply = object_result(plan)
             if proactive and active.extend(self, q, plan["id"], reply.get("extension")):
                 reply.pop("decision", None)
@@ -1520,6 +1654,10 @@ class Coordinator:
                                 if not q[key] and key in d:
                                     q[key] = d[key]
                             q.update(status="установлен", decision=d, missing="")
+                            if adaptive:
+                                self.update_flow(q)
+                            if q.get("code_required"):
+                                q["stop"] = "Вывод прошёл проверку доказательств и рецензию"
                             self.c.save(q)
                             self.c.event(q["id"], "Вывод подтверждён проверяющим")
                             return
@@ -1536,9 +1674,12 @@ class Coordinator:
             if adaptive and not planned and (not d or need_review):
                 q["passive_plan"] = True
                 before = len(self.evidence(q))
-                progress |= await initiative.read(self, q, fallback=True)
-                if not progress or len(self.evidence(q)) > before:
+                if q.get("code_required"):
                     progress |= await self.navigate(q, fallback=True)
+                if not q.get("code_directed"):
+                    progress |= await initiative.read(self, q, fallback=True)
+                    if not progress or len(self.evidence(q)) > before:
+                        progress |= await self.navigate(q, fallback=True)
                 if (
                     not q.get("active")
                     and not self.c.get("cli_unavailable")
@@ -1614,8 +1755,13 @@ class Coordinator:
                 exhausted and not progress
             ):
                 break
-        q["status"] = "частичный"
         q["code_status"] = self.code_status(q)
+        if q.get("code_required") and self.waiting_repos and q.get("code_gap"):
+            self.update_flow(q)
+            # Leave a planning turn for the first successful checkout after key handoff.
+            q["round"] = min(q["round"], self.cfg["rounds"] - 1)
+            raise KeyRequired(next(iter(self.waiting_repos.values())))
+        q["status"] = "частичный"
         used = sum(e["owner"] == q["id"] for e in self.evidence(q))
         q["stop"] = (
             "Исчерпано время дела"
@@ -1675,6 +1821,8 @@ class Coordinator:
             q["missing"] = boundary.gap(
                 q, any(src.get("attachment") for src in self.sources.values())
             )
+        if q.get("code_directed") and q.get("code_gap"):
+            q["missing"] = q["code_gap"]
         self.c.save(q)
         self.c.event(q["id"], "Частичный результат · " + q["missing"])
 
@@ -1695,6 +1843,14 @@ class Coordinator:
         flow = {
             "checks": len(scoped),
             "limit": self.cfg["checks_per_question"],
+            "origin": (
+                "продление --extend"
+                if self.c.get("budget_extension", {}).get("epoch") == self.c.get("epoch")
+                else self.cfg.get("_check_origin", "снимок дела")
+            )
+            + (" + указание оператора" if q.get("code_directions") else ""),
+            "round": q["round"],
+            "round_limit": self.cfg["rounds"],
             "calls": sum(e["action"]["action"] == "call" for e in evidence),
             "records": len(history),
             "files": len(reads),
@@ -1764,7 +1920,11 @@ class Coordinator:
             await self.c.recover()
         if not self.c.get("split_done"):
             self.c.stage("Разбор жалобы")
-            if self.adaptive and self.cfg.get("workers", 1) > 1:
+            if (
+                self.adaptive
+                and self.cfg.get("workers", 1) > 1
+                and not any(s["kind"] == "git" for s in self.sources.values())
+            ):
                 # The model does not authorize or launch MCP. Start catalogue queries
                 # concurrently with decomposition, even if the CLI later times out.
                 self.discovering = {
@@ -1777,6 +1937,10 @@ class Coordinator:
                     and not (self.production and boundary.excluded(s))
                 }
             await self.start()
+        if code_request.pending(self.c):
+            if self.discovering:
+                await asyncio.gather(*self.discovering.values())
+            return
         await self.open_sources()
         if not self.legacy and self.cfg.get("memory", True):
             await asyncio.to_thread(memory.rebuild, self.c.path.parent, self.cfg, missing_only=True)
@@ -1795,6 +1959,8 @@ class Coordinator:
         readings = {e["id"]: e for q in self.c.questions() for e in self.evidence(q)}
         self.c.put("access", initiative.access(readings.values()))
         self.c.put("unavailable", self.reasons | self.cfg.get("unmapped", {}))
+        if code_request.pending(self.c):
+            return
         if self.key_needed:
             self.c.put("ssh_request", self.key_needed)
             return
@@ -1810,9 +1976,24 @@ class Coordinator:
                 "*",
                 "Продакшен · записи только из вложений · стенд для структуры и синтетических тестов",
             )
+        opened = [q for q in self.c.questions() if q["status"] == "открыт"]
+        self.code_focus = bool(opened) and all(q.get("code_directed") for q in opened)
+        git = [n for n, s in self.sources.items() if s["kind"] == "git"]
+        focused = [q for q in opened if q.get("code_directed") and not q.get("code_directions")]
+        if focused and git and not any(r["kind"] == "clone" for r in self.c.rows()):
+            self.c.stage("Чтение исходников до общего поиска")
+            for n in git:
+                await self.source(n, self.c.get("initial_query"))
+            for q in focused:
+                await self.navigate(q)
+                self.c.save(q)
         self.c.stage("Поиск по подключённым источникам")
         await asyncio.gather(
-            *(self.source(n, self.c.get("initial_query")) for n in list(self.sources))
+            *(
+                self.source(n, self.c.get("initial_query"))
+                for n in list(self.sources)
+                if n not in self.catalog
+            )
         )
         self.c.put("excluded_sources", self.excluded)
         # Rebuild catalogue entries from completed receipts before resuming the next plan.

@@ -12,7 +12,15 @@ from pathlib import Path
 
 from .common import mcp_allowed, mcp_enabled, mcp_profile, profile_root, strings
 from .database import SQL_FIELDS, SQL_TOOLS, check_query, database_tool
-from .discovery import READ_VERBS, WRITE_VERBS, pinned_file, repositories, visible_tool, words
+from .discovery import (
+    READ_VERBS,
+    WRITE_VERBS,
+    pinned_file,
+    repositories,
+    scm_index,
+    visible_tool,
+    words,
+)
 from .mcp_wire import exchange
 
 
@@ -395,6 +403,7 @@ def run(job):
     return {
         "text": text[:36000],
         "repositories": candidates,
+        "scm_index": scm_index(objects, source["server"], action["tool"]),
         "graph_hits": graph_hits(objects, action["tool"], query=query, server=source["server"]),
         "code_ref": pinned_file(source["server"], action["tool"], action["arguments"], objects),
     }

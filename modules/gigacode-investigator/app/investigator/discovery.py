@@ -98,18 +98,20 @@ def remote_url(value):
         or any(c.isspace() or ord(c) < 32 for c in value)
     ):
         return None
-    if re.fullmatch(r"git@[\w.-]+:[\w./-]+", value):
-        return value
+    if re.fullmatch(r"git@[\w][\w.-]*:[\w./-]+", value):
+        return None if ".." in value.split(":", 1)[1].split("/") else value
     try:
         p = urlsplit(value)
         if (
             p.scheme not in {"https", "ssh"}
             or not p.hostname
-            or p.password
+            or not re.fullmatch(r"[\w:][\w.:-]*", p.hostname)
+            or p.password is not None
             or p.query
             or p.fragment
-            or (p.username and not (p.scheme == "ssh" and p.username == "git"))
-            or not re.fullmatch(r"/[\w.%~@/-]+", p.path)
+            or (p.username is not None and not (p.scheme == "ssh" and p.username == "git"))
+            or not re.fullmatch(r"/[\w.~@/-]+", p.path)
+            or ".." in p.path.split("/")
         ):
             return None
         _ = p.port
@@ -118,14 +120,135 @@ def remote_url(value):
         return None
 
 
+_SCM = {"bitbucket", "scm", "git", "bb", "repository", "repositories", "repos", "repo"}
+_IDENTIFIER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,159}")
+_CLONE_FIELDS = (
+    "clone_url",
+    "cloneUrl",
+    "git_url",
+    "gitUrl",
+    "ssh_url",
+    "sshUrl",
+    "httpCloneUrl",
+    "sshCloneUrl",
+    "ssh_clone_url",
+    "cloneUrlSsh",
+)
+
+
+def scm_tool(server, tool):
+    """Classify only SCM directory reads, not files, search results in code or comments."""
+    if not (words(server) | words(tool)) & _SCM:
+        return ""
+    name = re.sub(r"[._-]", "", tool).casefold()
+    match = re.fullmatch(
+        r"(?:bitbucket|git|scm|bb)?(?:get|read|fetch|list|find|search|describe|show|lookup|resolve)"
+        r"(projects?|(?:project)?(?:repos?|repository|repositories)(?:details|metadata)?)",
+        name,
+    )
+    if not match:
+        return ""
+    return "project" if match[1] in ("project", "projects") else "repository"
+
+
+def _nodes(payload, depth=0):
+    if depth > 6:
+        return
+    if isinstance(payload, list):
+        for item in payload:
+            yield from _nodes(item, depth + 1)
+    elif isinstance(payload, dict):
+        if (
+            payload.get("status") in ("rejected", "unresolved")
+            or payload.get("confidence") == "UNRESOLVED"
+        ):
+            return
+        yield payload
+        for key in (
+            "results",
+            "values",
+            "items",
+            "nodes",
+            "service",
+            "services",
+            "root",
+            "repository",
+            "repositories",
+            "repos",
+            "projects",
+            "data",
+            "result",
+        ):
+            if key in payload:
+                yield from _nodes(payload[key], depth + 1)
+
+
+def _identifier(*values):
+    return next(
+        (v for v in values if isinstance(v, str) and _IDENTIFIER.fullmatch(v) and ".." not in v), ""
+    )
+
+
+def repository_name(node):
+    """Return a search key, never a remote, from a typed repository summary."""
+    parent = node.get("project")
+    project = _identifier(
+        node.get("project_key"),
+        node.get("projectKey"),
+        parent.get("key") if isinstance(parent, dict) else parent,
+        node.get("workspace"),
+    )
+    full = node.get("full_name") or node.get("fullName")
+    owner, _, name = full.rpartition("/") if isinstance(full, str) else ("", "", "")
+    project = project or _identifier(owner)
+    repo = _identifier(
+        node.get("slug"),
+        node.get("repositorySlug"),
+        node.get("repository_slug"),
+        node.get("repoSlug"),
+        node.get("repo_slug"),
+        name,
+        node.get("name"),
+    ).removesuffix(".git")
+    return f"{project}/{repo}" if project and repo else repo
+
+
+def scm_index(objects, server, tool):
+    """Preserve strictly typed keys before long MCP output is clipped for model context."""
+    kind = scm_tool(server, tool)
+    if not kind:
+        return {}
+    entries = {}
+    for node in _nodes(objects):
+        if kind == "project":
+            key = _identifier(node.get("key"), node.get("projectKey"), node.get("project_key"))
+            name = node.get("name")
+            if key:
+                entries[key] = name[:120] if isinstance(name, str) else ""
+        elif repo := repository_name(node):
+            entries[repo] = ""
+        if len(entries) >= 512:
+            break
+    return {kind: entries} if entries else {}
+
+
+def _clone_urls(node):
+    links = node.get("links")
+    clone = links.get("clone", []) if isinstance(links, dict) else []
+    if isinstance(clone, dict):
+        clone = list(clone.values()) if "href" not in clone else [clone]
+    if isinstance(clone, list):
+        for item in clone:
+            yield item.get("href") if isinstance(item, dict) else item
+    for key in _CLONE_FIELDS:
+        yield node.get(key)
+
+
 def repositories(payload, server, tool):
     """Accept repository descriptors, never URLs embedded in complaint text or document prose."""
     graph = tool.startswith("code_graph_") or "graph" in words(server + "_" + tool)
-    repository_tool = bool(
-        words(server + "_" + tool)
-        & {"bitbucket", "repos", "repo", "repository", "repositories", "scm", "git"}
-    )
-    if words(tool) & {
+    repository_tool = scm_tool(server, tool) == "repository"
+    if not (graph or repository_tool) or words(tool) & {
         "file",
         "files",
         "source",
@@ -137,60 +260,26 @@ def repositories(payload, server, tool):
     }:
         return {}
     found = {}
-
-    def add(label, urls):
+    for node in _nodes(payload):
+        urls = []
+        if graph and node.get("type") in ("Repository", "Service"):
+            meta = node.get("metadata")
+            meta = meta if isinstance(meta, dict) else {}
+            label = meta.get("repository") or node.get("label")
+            urls = [meta.get("source"), *_clone_urls(meta), *_clone_urls(node)]
+            if isinstance(label, dict):
+                urls.extend(_clone_urls(label))
+                label = repository_name(label)
+        elif repository_tool:
+            label = repository_name(node)
+            urls = list(_clone_urls(node))
+        else:
+            continue
         valid = [url for url in urls if remote_url(url)]
         if valid:
             url = min(valid, key=lambda value: value.startswith("https://"))
             key = "git-" + digest(url)[:14]
             found.setdefault(key, {"url": url, "description": str(label or url)[:200]})
-
-    def visit(node):
-        if isinstance(node, list):
-            for item in node:
-                visit(item)
-        if not isinstance(node, dict):
-            return
-        meta = node.get("metadata")
-        if graph and node.get("type") in ("Repository", "Service") and isinstance(meta, dict):
-            add(
-                meta.get("repository") or node.get("label"),
-                [meta.get(k) for k in ("source", "git_url", "ssh_url", "sshCloneUrl", "clone_url")],
-            )
-        if repository_tool:
-            label = node.get("slug") or node.get("full_name") or node.get("name")
-            links = node.get("links")
-            if isinstance(label, str):
-                clone = links.get("clone", []) if isinstance(links, dict) else []
-                urls = (
-                    [v.get("href") for v in clone if isinstance(v, dict)]
-                    if isinstance(clone, list)
-                    else []
-                )
-                add(
-                    label,
-                    urls
-                    + [
-                        node.get(k)
-                        for k in ("clone_url", "git_url", "ssh_url", "httpCloneUrl", "sshCloneUrl")
-                    ],
-                )
-        for key, value in node.items():
-            if key in {
-                "results",
-                "values",
-                "items",
-                "nodes",
-                "service",
-                "repository",
-                "repositories",
-                "data",
-                "result",
-                "content",
-            }:
-                visit(value)
-
-    visit(payload)
     return found
 
 

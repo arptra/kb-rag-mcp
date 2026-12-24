@@ -11,7 +11,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import attachments, memory
+from . import attachments, code_request, memory
 from .access import WAITING, forget_keys, key_path, remembered_key, ssh_url, update_reference
 from .common import (
     CASE_HOME,
@@ -155,6 +155,11 @@ def parser():
                 action="store_true",
                 help="один раз продлить исчерпанный бюджет частичного дела",
             )
+            a.add_argument(
+                "--read-code",
+                metavar="TEXT",
+                help="дочитать код по новому указанию без потери результатов",
+            )
             a.add_argument("--coordinator-fd", type=int, help=argparse.SUPPRESS)
         if cmd == "amend":
             a.add_argument(
@@ -243,11 +248,38 @@ def advance(c):
                 if c.ssh_key:
                     c.put("key_attempt", c.get("key_attempt", 0) + 1)
             c.put("ssh_request", None)
+            code_request.apply(c)
             c.slots = asyncio.Semaphore(c.get("config")["workers"])
             asyncio.run(work(c))
             requested = c.get("ssh_request")
             if not requested:
-                break
+                if c.get("verification"):
+                    from .verify import finish
+
+                    finish(c)
+                    c.put("status", "готово")
+                    return
+                if code_request.pending(c):
+                    continue
+                c.stage("Собираю итоговый отчёт")
+                render(c)
+                if c.get("config").get("memory", True):
+                    memory.archive(c)
+                # A follow-up can arrive during planning, review, or report rendering.
+                # A writer sees either a running coordinator or a completed case.
+                c.db.execute("BEGIN IMMEDIATE")
+                try:
+                    more = bool(code_request.pending(c))
+                    if not more:
+                        c.event("*", f"Отчёт: {c.path / 'report.md'}")
+                        c.put("status", "готово")
+                    c.db.execute("COMMIT")
+                except BaseException:
+                    c.db.execute("ROLLBACK")
+                    raise
+                if more:
+                    continue
+                return
             c.put("paused_at", time.time())
             c.put("ssh_prompts", c.get("ssh_prompts", 0) + 1)
             c.stage(f"Для клонирования {requested} нужен путь к SSH-ключу Bitbucket")
@@ -270,18 +302,6 @@ def advance(c):
                 return
             c.office.emit(0, "Stop")
             c.put("status", "работает")
-        if c.get("verification"):
-            from .verify import finish
-
-            finish(c)
-            c.put("status", "готово")
-            return
-        c.stage("Собираю итоговый отчёт")
-        render(c)
-        if c.get("config").get("memory", True):
-            memory.archive(c)
-        c.event("*", f"Отчёт: {c.path / 'report.md'}")
-        c.put("status", "готово")
     except KeyboardInterrupt:
         c.event("*", "Расследование прервано")
         c.put("status", "прервано")
@@ -429,6 +449,9 @@ def _solver_status(cfg):
 
 
 def doctor(cfg, smoke, key, home=CASE_HOME):
+    print(
+        f"Проверки на вопрос · {cfg.get('checks_per_question', 48)} ({cfg.get('_check_origin', 'профиль')}) · раунды {cfg.get('rounds', 18)} · время дела {cfg.get('case_seconds', 2400)} с"
+    )
     info = cli_info(cfg)
     print("CLI:", dump(info))
     _solver_status(cfg)
@@ -491,6 +514,7 @@ def new_revision(c, revised, cfg, restored=None):
             c.put("cli_unavailable", "")
         c.put("ssh_prompts", 0)
         c.put("split_done", False)
+        c.put("code_cursor", len(c.get("code_requests", [])))
         c.put("instructions", PROMPT_REV)
         c.put("summary_order", [])
         c.put("paused_at", None)
@@ -527,7 +551,7 @@ def extend_budget(c):
     reopen = [
         q
         for q in pending
-        if q["round"] < limits["rounds"]
+        if q["round"] - q.get("round_offset", 0) < limits["rounds"]
         and not (
             q["stop"] == "Исчерпан лимит проверок"
             and limits["checks_per_question"] == base["checks_per_question"]
@@ -712,6 +736,10 @@ def main(argv=None, *, chat_project=None):
                     label, {"kind": "git", "url": str(Path.cwd()), "checks": {}}
                 )
             if chat_project:
+                if not a.repo:
+                    code_request.named_checkout(
+                        cfg, chat_project, (a.complaint or "") + "\n" + (a.hint or "")
+                    )
                 # The free-form route always concerns a real support incident.
                 cfg["data_mode"] = "production"
             if not cfg["sources"] and not snapshots and from_chat:
@@ -753,6 +781,8 @@ def main(argv=None, *, chat_project=None):
                     c.put("input_warnings", warnings)
                     for warning in warnings:
                         c.event("*", warning)
+                if a.repo:
+                    c.put("requested_checkout", "workspace")
                 c.put("epoch", 1)
                 c.put("ssh_prompts", 0)
                 c.put("created", time.time())
@@ -796,6 +826,19 @@ def main(argv=None, *, chat_project=None):
             if a.cmd == "status":
                 display(c, a)
                 return 0
+            if a.cmd == "resume" and a.read_code is not None:
+                if a.extend or a.coordinator_fd is not None:
+                    raise ValueError("Для запроса кода не нужны --extend и --coordinator-fd")
+                if chat_project and c.get("chat_project") != str(chat_project):
+                    raise ValueError("Дело не привязано к этому проекту GigaCode")
+                code_request.enqueue(c, a.read_code)
+                if c.owned() and c.get("status") in RUNNING:
+                    print("Запрос на чтение кода передан действующему координатору.")
+                    return 0
+                # A worker can be releasing its lock after setting the final state.
+                until = time.monotonic() + 1
+                while c.owned() and time.monotonic() < until:
+                    time.sleep(0.04)
             if a.cmd == "resume" and a.extend and c.owned():
                 print("Расследование уже выполняется. Бюджет не изменён.")
                 return 0
@@ -823,7 +866,9 @@ def main(argv=None, *, chat_project=None):
                     if revised != (c.path / "ticket.md").read_text():
                         new_revision(c, revised, c.get("config"))
                 elif a.cmd == "resume" and a.coordinator_fd is None:
-                    if a.extend:
+                    if code_request.pending(c):
+                        c.put("status", "запускается")
+                    elif a.extend:
                         if not extend_budget(c):
                             return 0
                     else:

@@ -8,7 +8,7 @@ import math
 import re
 from urllib.parse import unquote, unquote_plus
 
-from .discovery import words
+from .discovery import scm_tool, words
 
 _LOCAL = {
     "git": {"clone", "search", "read", "test"},
@@ -45,7 +45,8 @@ _METADATA = re.compile(
 )
 _CODE = re.compile(
     r"(?:bitbucket|git|scm|bb)?(?:get|read|fetch|list|find|search|describe|show|browse)"
-    r"(?:repos?|repository|repositories|projects?|branches|branch|commits?|tags?|diffs?|"
+    r"(?:(?:project)?(?:repos?|repository|repositories)(?:details|metadata)?|projects?|"
+    r"branches|branch|commits?|tags?|diffs?|"
     r"changes|code|files?|source|tree|filecontent|filecontents|repositoryfiles?|repositorytree|"
     r"repositoryfilecontent|repositorybranches|blobs?|pullrequests?|pullrequestdiff)"
 )
@@ -162,6 +163,7 @@ def _classify(source, name):
         return "graph"
     if _CODE.fullmatch(key) and (
         provider & _SCM
+        or ("bb" in provider and scm_tool(server, name))
         or key.startswith(("bitbucket", "git", "scm", "bb"))
         or "repository" in key
         or "repositories" in key

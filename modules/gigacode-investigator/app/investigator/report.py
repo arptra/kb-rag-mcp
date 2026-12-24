@@ -114,6 +114,35 @@ def render(c):
             lines.append("")
         if q.get("code_status") and q["goal"] != "rule":
             lines.append("Проверка кода · " + q["code_status"])
+        if q.get("code_progress"):
+            lines.extend([q["code_progress"], ""])
+            lines.extend("- " + item for item in q["code_reads"])
+            lines.extend("- Ошибка Git · " + item for item in q["code_failures"])
+            if q.get("code_alternatives"):
+                lines.extend(["", "Одноимённые реализации в прочитанном коде", ""])
+                for group in q["code_alternatives"]:
+                    defs = ", ".join(
+                        f"{site['path']}:{site['line']}"
+                        + (" (вызов подтверждён javac)" if site["linked"] else "")
+                        for site in group["definitions"]
+                    )
+                    calls = ", ".join(f"{site['path']}:{site['line']}" for site in group["callers"])
+                    lines.append(
+                        f"- {group['name']} · {defs}. Возможные места вызова · "
+                        + (calls or "не найдены")
+                    )
+            if q.get("code_conditions"):
+                lines.extend(
+                    [
+                        "",
+                        "Условия в исходниках. Срабатывание для операции требует отдельного подтверждения.",
+                        "",
+                    ]
+                )
+                lines.extend("- " + item for item in q["code_conditions"])
+            if q.get("code_gap"):
+                lines.append("Осталось проверить · " + q["code_gap"])
+            lines.append("")
         if q.get("stop"):
             lines.append("Остановка · " + q["stop"])
         if q.get("warning"):
