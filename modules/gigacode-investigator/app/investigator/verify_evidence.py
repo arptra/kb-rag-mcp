@@ -7,6 +7,7 @@ from pathlib import Path
 from .common import clean
 from .discovery import words
 from .routing import code_path
+from .stand import CODEGRAPH
 
 _SHA = re.compile(r"[a-f0-9]{40}|[a-f0-9]{64}")
 _FILE_ROW = re.compile(r"(.+?):\d+: (.*)")
@@ -62,6 +63,8 @@ _EMPTY = re.compile(
 def _kind(co, name, job, tool, result):
     source = co.sources[name]
     typ = source["kind"]
+    if typ == "mcp" and tool in CODEGRAPH:
+        return "graph"
     if co.history(name, job):
         return "history"
     if _SHA.fullmatch(str(result.get("version") or "")):
@@ -289,6 +292,10 @@ def validate_citations(citations, facts):
         if not isinstance(ref, str) or ref not in known or side not in ("for", "against"):
             raise ValueError("Нужны ID проверки этого утверждения и сторона for или against")
         fact = known[ref]
+        if fact.get("action") in CODEGRAPH:
+            raise ValueError(
+                "Внешний CodeGraph показывает кандидатов. Для цитаты нужен первоисточник."
+            )
         if (
             not isinstance(quote, str)
             or not quote.strip()

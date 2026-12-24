@@ -59,6 +59,16 @@ def model(cli, role, payload, timeout, legacy=False, previous=False):
         from .initiative import GUIDANCE
 
         instructions = {role: instructions[role] + GUIDANCE}
+    if payload.get("scan_packet") and role == "code":
+        from .graph_agent import SCAN
+
+        instructions = {role: SCAN}
+    elif payload.get("code_graph"):
+        from .graph_agent import GUIDE, compact
+
+        payload = compact(payload)
+        if role in {"plan", "graph", "code", "review"}:
+            instructions = {role: instructions[role] + "\n" + GUIDE}
     if payload.get("production_case"):
         from .boundary import GUIDANCE
 

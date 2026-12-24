@@ -182,7 +182,9 @@ class Case:
             receipt = self.path / "evidence" / (aid + ".json")
             receipt.parent.mkdir(exist_ok=True)
             now = time.time()
-            timeout = min(float(self.get("config")["timeout"]), max(0.0, self.deadline - now))
+            cfg = self.get("config")
+            limit = cfg.get("clone_timeout", cfg["timeout"]) if kind == "clone" else cfg["timeout"]
+            timeout = min(float(limit), max(0.0, self.deadline - now))
             self.db.execute(
                 "INSERT INTO attempts VALUES (?,?,?,?,?,?,?,?,NULL)",
                 (aid, tag, self.get("epoch"), q, kind, dump(intent), now, now + timeout),

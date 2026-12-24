@@ -114,6 +114,30 @@ def render(c):
             lines.append("")
         if q.get("code_status") and q["goal"] != "rule":
             lines.append("Проверка кода · " + q["code_status"])
+        if q.get("sweeps"):
+            from .repo_sweep import describe
+
+            lines.extend(["", "Охват исходников", ""])
+            for name, s in q["sweeps"].items():
+                lines.append("- " + describe(name, s))
+                if s.get("ledger"):
+                    lines.append(f"  Журнал файлов и цитат · [{s['ledger']}]({s['ledger']})")
+                if s.get("reasons"):
+                    lines.append(
+                        "  Причины пропусков · "
+                        + ", ".join(f"{k} {v}" for k, v in s["reasons"].items())
+                    )
+                r = s.get("reader", {})
+                if r:
+                    lines.append(
+                        f"  Отмечено кандидатов моделью · {r['candidates']}. Неопределённых · {r['uncertain']}. Осталось файлов · {r['pending']}."
+                    )
+            lines.extend(
+                [
+                    f"Локальных запросов к графу · {len(q.get('graph_log', []))}. Совпадение символов и цитаты показывают места проверки. Для вывода об операции нужны отдельные доказательства.",
+                    "",
+                ]
+            )
         if q.get("code_progress"):
             lines.extend([q["code_progress"], ""])
             lines.extend("- " + item for item in q["code_reads"])

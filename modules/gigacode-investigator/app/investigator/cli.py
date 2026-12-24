@@ -46,7 +46,21 @@ def parser():
     d.add_argument(
         "--smoke", action="store_true", help="проверить живой ответ модели на нейтральный запрос"
     )
+    g = sub.add_parser("graph", help="страница локального графа исходников")
+    g.add_argument("case_id")
+    g.add_argument("tool")
+    g.add_argument("term", nargs="?", default="")
+    g.add_argument("--question", default="Q1")
+    g.add_argument("--source", default="")
+    g.add_argument("--offset", type=int, default=0)
+    server = sub.add_parser("code-mcp", help="stdio MCP только для чтения графа одного дела")
+    server.add_argument("case_id")
     r = sub.add_parser("run")
+    r.add_argument(
+        "--full-code",
+        action="store_true",
+        help="передать модели все доступные окна исходников для построчной проверки цитат",
+    )
     complaint = r.add_mutually_exclusive_group(required=True)
     complaint.add_argument("--ticket", type=Path)
     complaint.add_argument("--complaint", help="текст жалобы")
@@ -719,6 +733,8 @@ def main(argv=None, *, chat_project=None):
                         if row["failed_steps"]:
                             print("Сбои или пустая выдача · " + ", ".join(row["failed_steps"]))
                 return 0
+            if a.full_code:
+                cfg["full_code"] = True
             for option in ("memory", "speculation"):
                 if getattr(a, option) is not None:
                     cfg[option] = getattr(a, option)
@@ -781,6 +797,8 @@ def main(argv=None, *, chat_project=None):
                     c.put("input_warnings", warnings)
                     for warning in warnings:
                         c.event("*", warning)
+                if a.ticket:
+                    c.put("file_ticket", True)
                 if a.repo:
                     c.put("requested_checkout", "workspace")
                 c.put("epoch", 1)
@@ -814,7 +832,7 @@ def main(argv=None, *, chat_project=None):
                     advance(c)
         else:
             if (a.cmd == "status" and a.case_id is None) or (
-                a.cmd in {"feedback", "report"} and a.case_id == "latest"
+                a.cmd in {"feedback", "report", "graph", "code-mcp"} and a.case_id == "latest"
             ):
                 a.case_id = latest(home)
             if not ID.fullmatch(a.case_id):
@@ -823,6 +841,15 @@ def main(argv=None, *, chat_project=None):
             if c.get("verification") and a.cmd not in {"status", "resume"}:
                 raise ValueError("Для этой проверки доступны status и resume")
             c.ssh_key = key
+            if a.cmd in {"graph", "code-mcp"}:
+                from . import graph_agent
+
+                if a.cmd == "code-mcp":
+                    graph_agent.serve(c)
+                    return 0
+                page = graph_agent.inspect(c, vars(a))
+                print(dump(page))
+                return int(bool(page.get("error")))
             if a.cmd == "status":
                 display(c, a)
                 return 0
@@ -864,9 +891,12 @@ def main(argv=None, *, chat_project=None):
                 if a.cmd == "amend":
                     revised = ticket_text(a.ticket)
                     if revised != (c.path / "ticket.md").read_text():
+                        c.put("file_ticket", True)
                         new_revision(c, revised, c.get("config"))
                 elif a.cmd == "resume" and a.coordinator_fd is None:
-                    if code_request.pending(c):
+                    from . import repo_sweep
+
+                    if code_request.pending(c) or repo_sweep.resume(c):
                         c.put("status", "запускается")
                     elif a.extend:
                         if not extend_budget(c):

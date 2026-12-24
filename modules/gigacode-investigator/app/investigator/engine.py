@@ -18,11 +18,13 @@ from . import (
     diagnosis,
     experiments,
     fixture,
+    graph_agent,
     initiative,
     itinerary,
     local_history,
     memory,
     metadata,
+    repo_sweep,
     routing,
     search_policy,
     stand,
@@ -89,6 +91,9 @@ class Coordinator:
         self.excluded = {}
         self.structural_sql = {}
         self.repo_locks = {}
+        self.scan_locks = {}
+        self.scanned = set()
+        self.model_scans = set()
         self.repos = case.path / "repos" / str(case.get("epoch"))
         self.repos.mkdir(parents=True, exist_ok=True)
         self.catalog = {}
@@ -389,6 +394,8 @@ class Coordinator:
 
     def history(self, name, action):
         s = self.sources[name]
+        if stand.external_index(s, action):
+            return False
         if getattr(self, "production", False):
             return (
                 s["kind"] == "history_files"
@@ -491,6 +498,15 @@ class Coordinator:
                     single=len(questions) == 1,
                     checkout=self.c.get("requested_checkout"),
                 )
+                if self.c.get("file_ticket") and q.get("full_code"):
+                    # Text inside a supplied ticket cannot opt the whole repository into model review.
+                    from .chat import full_code
+
+                    q["full_code"] = full_code(self.c.get("operator_prompt", ""))
+                if self.cfg.get("full_code") and not q.get("skip_code"):
+                    q.update(
+                        goal="incident", code_required=True, code_directed=True, full_code=True
+                    )
             self.c.save(q)
             self.c.event(q["id"], q["quote"][:200])
         self.c.put(
@@ -568,6 +584,7 @@ class Coordinator:
         guards = branches.mine(evidence, q["id"])
         return {
             **review,
+            **graph_agent.view(q),
             "question": {
                 k: q[k]
                 for k in (
@@ -751,6 +768,8 @@ class Coordinator:
             reads = code_request.inspect(self, q, self.evidence(q))
             if q["code_gap"]:
                 raise ValueError(q["code_gap"])
+            if q.get("graph_queue"):
+                raise ValueError("В очереди остались запросы к графу исходников")
             if d.get("kind") == "rule":
                 raise ValueError("Нужно проверить путь выполнения по исходникам")
             if d.get("kind") != "attempts" and (
@@ -759,6 +778,7 @@ class Coordinator:
             ):
                 raise ValueError("Нужна ссылка на фактически прочитанный исходник этого вопроса")
             code_request.check_selection(q, d)
+            repo_sweep.check_dispatch(self, q, d, reads)
         if d.get("kind") == "attempts":
             parts = d.get("attempts")
             if (
@@ -811,6 +831,10 @@ class Coordinator:
             if not res or res["code"] or not quote or quote not in res["out"]:
                 raise ValueError("цитата не найдена в успешном выводе")
             intent = json.loads(row["intent"])
+            if stand.external_index(self.sources[intent["source"]], intent["action"]):
+                raise ValueError(
+                    "Внешний граф даёт направление поиска. Нужна цитата первоисточника."
+                )
             if not self.permitted(intent["source"], intent["action"]):
                 raise ValueError("Артефакт другого контура не доказывает событие")
             if intent.get("artifact", "").startswith("replay:"):
@@ -1014,8 +1038,10 @@ class Coordinator:
             fields.update(k for k in ("operation", "attempt", "anchor") if k in d)
         return {key: d[key] for key in fields}
 
-    async def checks(self, q, reply, *, batch=2, receipts=None, exploratory=False):
-        found = False
+    async def checks(
+        self, q, reply, *, batch=2, receipts=None, exploratory=False, navigation=False
+    ):
+        found = await graph_agent.dispatch(self, q, reply.get("graph_queries"))
         for h in reply.get("hypotheses", []) if isinstance(reply.get("hypotheses"), list) else []:
             if isinstance(h, str) and h[:400] not in q["hypotheses"]:
                 q["hypotheses"].append(h[:400])
@@ -1051,6 +1077,18 @@ class Coordinator:
                     "test",
                 ):
                     await self.checkout(name)
+                    if q.get("code_required") and not raw.get("revision"):
+                        await repo_sweep.ensure(self, q, name)
+                        if (
+                            raw.get("action") == "search"
+                            and navigation
+                            and q.get("sweeps", {}).get(name, {}).get("indexed_route")
+                        ):
+                            raw = repo_sweep.lead(
+                                self, q, prior.values(), name, raw.get("query", "")
+                            )
+                            if not raw:
+                                continue
                 name, job, pred, hyps, art = self.normalize(raw, exploratory=exploratory)
                 if not self.permitted(name, job):
                     raise ValueError(
@@ -1338,6 +1376,8 @@ class Coordinator:
                         and e["source"] not in blocked
                     )
                 ]
+            indexed = {name for name, s in q.get("sweeps", {}).items() if s.get("indexed_route")}
+            walk_catalog = {name: entry for name, entry in catalog.items() if name not in indexed}
             raw = active.revision_read(q, owned) or active.coverage_read(q, owned)
             if not raw and (required or not measured):
                 # Resolve the requested repository and file first. A walk in a different
@@ -1361,8 +1401,8 @@ class Coordinator:
                         except (ValueError, RecursionError):
                             # The normal experiment phase records invalid configurations.
                             pass
-                    raw = code_walk.next_step(
-                        catalog,
+                    raw = repo_sweep.lead(self, q, owned) or code_walk.next_step(
+                        walk_catalog,
                         self.sources,
                         evidence,
                         q,
@@ -1382,7 +1422,7 @@ class Coordinator:
                     )
                 if not raw and targeted:
                     raw = code_walk.next_step(
-                        catalog,
+                        walk_catalog,
                         self.sources,
                         evidence,
                         q,
@@ -1404,6 +1444,7 @@ class Coordinator:
                         )
                     ]
                 },
+                navigation=True,
             )
             current = [e for e in self.evidence(q) if e["owner"] == q["id"]]
             if len(current) == len(owned):
@@ -1475,7 +1516,7 @@ class Coordinator:
             return
         try:
             co = self
-            if q.get("code_directions"):
+            if q.get("code_directions") or q.get("scan_pass"):
                 co = copy.copy(self)
                 co.cfg = dict(
                     self.cfg,
@@ -1518,7 +1559,26 @@ class Coordinator:
                 advanced = False
                 adaptive = getattr(self, "adaptive", False)
                 if q.get("code_required"):
+                    if q.get("scan_pass") or q.get("code_directions"):
+                        # A follow-up can request a complete review after the last known
+                        # read. No new search or clone is required to reopen that checkout.
+                        opened = dict.fromkeys(
+                            [
+                                *q.get("sweeps", {}),
+                                *(
+                                    row["source"]
+                                    for row in self.evidence(q)
+                                    if row.get("git")
+                                    and row["owner"] == q["id"]
+                                    and not row["code"]
+                                ),
+                            ]
+                        )
+                        for name in opened:
+                            if self.catalog.get(name, {}).get("version"):
+                                await repo_sweep.ensure(self, q, name)
                     advanced |= await self.navigate(q)
+                    advanced |= await graph_agent.automatic(self, q)
                 if getattr(self, "production", False) and q["goal"] == "incident":
                     advanced |= await local_history.collect(self, q)
                     if n == 0 and (
@@ -1556,6 +1616,13 @@ class Coordinator:
                 advanced |= await active.advance(self, q)
                 if guided and not active.multi_attempt(q):
                     advanced |= await counterfactual.advance(self, q)
+            if q.get("sweeps"):
+                advanced |= await graph_agent.automatic(self, q)
+                advanced |= await repo_sweep.advance(self, q)
+                if code_request.pending(self.c) or time.time() >= self.c.deadline:
+                    break
+                if q.get("full_code") and advanced:
+                    advanced |= await self.navigate(q)
             if deferred and not q.get("active", {}).get("trials"):
                 advanced |= await self.checks(q, {"checks": deferred})
             if guided:
@@ -1584,7 +1651,14 @@ class Coordinator:
             missing = phrase(reply, "missing")
             if missing and not (adaptive and initiative.denial(missing)):
                 q["missing"] = missing
-            d = reply.get("decision")
+            # A decision cannot anticipate the result of a graph request in the same turn.
+            d = (
+                None
+                if q.get("sweeps")
+                and isinstance(reply.get("graph_queries"), list)
+                and reply.get("graph_queries")
+                else reply.get("decision")
+            )
             need_review = False
             if d:
                 try:
@@ -1790,6 +1864,16 @@ class Coordinator:
             if q["round"] >= self.cfg["rounds"]
             else "После смены маршрута новых результатов нет"
         )
+        if q.get("sweeps") and (repo_sweep.gap(q) or q.get("graph_queue")):
+            q["scan_pending"] = bool(q.get("graph_queue")) or any(
+                s.get("phase") != "ready"
+                or (s.get("full") and s.get("reader", {}).get("pending", True))
+                for s in q["sweeps"].values()
+            )
+            if q["scan_pending"]:
+                q["stop"] = "Обход исходников не завершён · " + (
+                    repo_sweep.gap(q) or "остались запросы к графу"
+                )
         self.c.event(q["id"], q["stop"] + " · " + q["code_status"])
         if getattr(self, "adaptive", False):
             if initiative.denial(q["missing"]):
@@ -1839,7 +1923,7 @@ class Coordinator:
             q["missing"] = boundary.gap(
                 q, any(src.get("attachment") for src in self.sources.values())
             )
-        if q.get("code_directed") and q.get("code_gap"):
+        if (q.get("code_directed") or q.get("scan_pending")) and q.get("code_gap"):
             q["missing"] = q["code_gap"]
         self.c.save(q)
         self.c.event(q["id"], "Частичный результат · " + q["missing"])

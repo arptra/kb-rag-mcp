@@ -312,6 +312,8 @@ def config(path=None, repo=None):
         raise ValueError("Нужно имя локального test_image для найденных репозиториев")
     if "ssh_base" in cfg and not isinstance(cfg["ssh_base"], str):
         raise ValueError("ssh_base должен быть адресом SSH Bitbucket")
+    if not isinstance(cfg.get("full_code", False), bool):
+        raise ValueError("full_code требует true или false")
     for k in ("speculation", "memory", "active_experiments"):
         if not isinstance(cfg.setdefault(k, True), bool):
             raise ValueError(f"{k}: требуется true или false")
@@ -319,6 +321,7 @@ def config(path=None, repo=None):
     for k, default, maximum in (
         ("rounds", 18, 40),
         ("workers", 3, 32),
+        ("clone_timeout", cfg.get("timeout", 900), 86400),
         ("timeout", 90, 3600),
         ("case_seconds", 2400, 86400),
         ("checks_per_question", 48, 100),

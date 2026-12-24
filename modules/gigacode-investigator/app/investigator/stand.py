@@ -54,6 +54,17 @@ _DOCS = re.compile(
     r"(?:kb|docs|confluence|wiki)?(?:search|list|get|read|find|fetch)"
     r"(?:documents?|docs?|pages?|articles?|chunks?|rules?|polic(?:y|ies)|knowledgebase|specifications?)"
 )
+# These exact names belong to the external CodeGraph provider. Keep its
+# optional cross-project arguments out of the generic graph contract.
+CODEGRAPH = {
+    "codegraph_explore": (("query",), {"projectPath", "maxFiles"}),
+    "codegraph_search": (("query",), {"projectPath", "kind", "limit"}),
+    "codegraph_context": (
+        ("task", "query"),
+        {"projectPath", "limit", "maxNodes", "depth", "maxCode", "includeCode"},
+    ),
+    "codegraph_callers": (("symbol",), {"projectPath", "file", "limit", "offset"}),
+}
 _GRAPH_TOOLS = {
     "codegraphsearch",
     "codegraphservice",
@@ -140,6 +151,10 @@ def _classify(source, name):
         return
     if _METADATA.fullmatch(key) and not key.endswith(("gettable", "getview", "getdatabase")):
         return "database"
+    if name in CODEGRAPH:
+        if source.get("role") not in ("data", "database", "logs") and not provider & _DB:
+            return "graph"
+        return
     if key in _GRAPH_TOOLS:
         return "graph"
     if source.get("role") in ("data", "database") or provider & _DB:
@@ -311,6 +326,24 @@ def _contract(source, name, spec):
         or not all(isinstance(k, str) and k in props for k in required)
     ):
         return
+    if name in CODEGRAPH:
+        primary, optional = CODEGRAPH[name]
+        if (
+            spec.get("annotations", {}).get("readOnlyHint") is not True
+            or spec.get("database")
+            or len(required) != 1
+            or required[0] not in primary
+            or not props.keys() <= (optional | {required[0]})
+        ):
+            return
+        for key, field in props.items():
+            if not isinstance(field, dict) or not _flat(field, group, _key(key)):
+                return
+            if key in {required[0], "projectPath", "file"} and (
+                field.get("type") != "string" or field.get("default") is not None
+            ):
+                return
+        return group, props, required
     for key, field in props.items():
         normalized = _key(key)
         if normalized not in _FIELDS[group] or not isinstance(field, dict):
@@ -367,6 +400,15 @@ def permitted(source, action, spec=None):
         or not all(k in args for k in required)
     ):
         return False
+    if action.get("tool") in CODEGRAPH:
+        # No path override, extra parameters or free-text instruction from an incident.
+        value = args.get(required[0])
+        return (
+            set(args) == set(required)
+            and _text(value)
+            and len(value) <= 240
+            and bool(re.fullmatch(r"[A-Za-z_]+(?:[. ][A-Za-z_]+)*", value))
+        )
     return all(_value(category, _key(k), v) for k, v in args.items())
 
 
@@ -440,3 +482,9 @@ def catalog_job(source, name, spec):
     ):
         return
     return dict(action="call", tool=name, arguments={required[0]: CATALOG_SQL})
+
+
+def external_index(src, action):
+    key = "read_tool" if action.get("action") == "read" else "tool"
+    tool = action.get("tool") or src.get(key)
+    return src.get("kind") == "mcp" and isinstance(tool, str) and tool in CODEGRAPH

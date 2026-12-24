@@ -22,6 +22,7 @@ from .discovery import (
     words,
 )
 from .mcp_wire import exchange
+from .stand import CODEGRAPH
 
 
 async def sdk_exchange(cfg, env, cwd, operation):
@@ -339,6 +340,12 @@ def run(job):
                 else {},
                 "database": db,
             }
+            if name in CODEGRAPH:
+                available[name]["annotations"] = {
+                    key: value
+                    for key, value in (annotations or {}).items()
+                    if key in {"readOnlyHint", "destructiveHint", "idempotentHint"}
+                }
         if action["action"] == "discover":
             return None
         name = action["tool"]
@@ -350,7 +357,7 @@ def run(job):
         required = available[name]["schema"].get("required", [])
         if not isinstance(args, dict) or any(k not in args for k in required):
             raise ValueError("Аргументы расходятся со схемой " + name)
-        if source.get("_production"):
+        if source.get("_production") or name in CODEGRAPH:
             from .stand import permitted
 
             live = dict(available[name], annotations=selected.get("annotations") or {})
@@ -390,6 +397,11 @@ def run(job):
         from .brief import documents
 
         return {"text": json.dumps(documents(objects), ensure_ascii=False), "repositories": {}}
+    if action["tool"] in CODEGRAPH:
+        # Unpinned index responses are navigation hints only. Never interpret
+        # their payload as an SCM authority, attested SHA or deployed code.
+        text = "\n".join(blocks) or json.dumps(structured, ensure_ascii=False)
+        return {"text": text[:36000], "repositories": {}}
     candidates = {}
     for obj in objects:
         candidates.update(repositories(obj, source["server"], action["tool"]))

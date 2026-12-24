@@ -128,10 +128,42 @@ def describes_incident(text):
     return bool(_DOMAIN.search(text) and _SYMPTOM.search(text))
 
 
+_FULL = re.compile(
+    r"^(?:(?:проверь(?:те)?|исследуй|изучи|прочитай|посмотри|обойди|проанализируй|перепроверь|найди|разбери|сканируй)"
+    r"\s+(?:полностью\s+)?(?:весь\s+(?:исходный\s+)?(?:код|репозиторий|проект|монолит)|всю\s+кодовую\s+базу|"
+    r"все\s+(?:реализации|модули|места\s+в\s+коде|ветки\s+кода|файлы\s+(?:проекта|репозитория))|"
+    r"(?:репозиторий|код|проект)\s+(?:целиком|полностью))|"
+    r"(?:(?:сделай|запусти|выполни)\s+)?полный\s+(?:обход|анализ|разбор)\s+(?:исходников|кода|репозитория))\b",
+    re.I,
+)
+
+
+def full_code(text):
+    """Require a direct operator instruction to send all eligible source windows to the CLI."""
+    if not isinstance(text, str):
+        return False
+    prose = _CLAUSES.sub(lambda m: m["end"] or "…", text[:32000])
+    for line in prose.splitlines():
+        if line.strip().startswith(("/", "!", "@", "--", "<", ">", "-", "#")):
+            continue
+        for sentence in re.split(r"[.!?](?=\s)", " ".join(line.split())):
+            if _META.search(sentence) or _OTHER_TASK.search(sentence):
+                continue
+            lead = _PREFIX.sub("", sentence.strip(), count=1)
+            parts = [lead]
+            if _INTENT.search(lead) or _EXPLICIT.search(lead) or _DOMAIN.match(lead):
+                parts += re.split(r",|\s+и\s+", lead)[1:]
+            if any(_FULL.match(_CODE_LEAD.sub("", part.strip(), count=1)) for part in parts):
+                return True
+    return False
+
+
 def requires_code(text):
     """An explicit request to inspect sources, never the contents of a quote or code block."""
     if not isinstance(text, str) or not text.strip():
         return False
+    if full_code(text):
+        return True
     prose = _CLAUSES.sub(lambda match: match["end"] or "…", text[:32_000])
     for line in prose.splitlines():
         line = " ".join(line.split())
@@ -170,6 +202,8 @@ def intention(text, *, existing=False):
         return ""
     if _EXPLICIT.search(line):
         return "start"
+    if full_code(line):
+        return "code" if existing else "start"
     if _code_lead(text[:420]) and requires_code(text):
         if existing:
             return "code"
@@ -364,6 +398,10 @@ def summary(state):
         for key in ("code_status", "code_progress", "code_gap"):
             if q.get(key):
                 lines.append(brief(q[key], 350))
+        if q.get("sweeps"):
+            from .repo_sweep import describe
+
+            lines.extend(describe(name, s) for name, s in q["sweeps"].items())
         for group in q.get("code_alternatives", [])[:3]:
             label = ", ".join(f"{d['path']}:{d['line']}" for d in group["definitions"])
             lines.append(brief("Варианты " + group["name"] + " · " + label, 320))

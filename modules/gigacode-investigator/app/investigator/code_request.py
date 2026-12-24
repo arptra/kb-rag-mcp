@@ -58,6 +58,22 @@ def apply(case):
             prior = q.get("code_directions", [])
             q["code_directions"] = list(dict.fromkeys([*prior, text]))
             q["code_hints"] = "\n".join([*reversed(q["code_directions"]), q["prior_code_hint"]])
+            from .chat import full_code
+
+            q["full_code"] = bool(q.get("full_code") or full_code(text))
+            q.pop("skip_code", None)
+            for k in (
+                "sweeps",
+                "scan_pending",
+                "graph_contacted",
+                "graph_pages",
+                "graph_log",
+                "graph_queue",
+                "graph_turn",
+                "graph_sent",
+                "external_graph",
+            ):
+                q.pop(k, None)
             q["code_required"] = q["code_directed"] = True
             q.update(goal="incident", status="открыт", decision=None, missing="", stalls=0)
             # Do not erase successful receipts or restart a model turn with a reused tag.
@@ -135,6 +151,7 @@ def direct(q, ticket, hint, *, single, checkout):
     if checkout:
         q["requested_checkout"] = checkout
     if requested:
+        q["full_code"] = chat.full_code(hints)
         q.update(code_required=True, code_directed=True, goal="incident")
 
 
@@ -177,8 +194,17 @@ def inspect(co, q, evidence):
             failures[0] if failures else "Нужен доступный репозиторий или чтение файла через MCP."
         )
     else:
-        gap = code_walk.pending(co.catalog, co.sources, evidence, q)
-    q["code_gap"] = gap
+        # Each indexed file has already gone through static review. Other repositories
+        # still use the incremental reader. Ambiguous dispatch is checked at decision time.
+        catalog = {
+            n: v
+            for n, v in co.catalog.items()
+            if not q.get("sweeps", {}).get(n, {}).get("indexed_route")
+        }
+        gap = code_walk.pending(catalog, co.sources, evidence, q)
+    from . import repo_sweep
+
+    q["code_gap"] = repo_sweep.gap(q) or gap
     return reads
 
 
