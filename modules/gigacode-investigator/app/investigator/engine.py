@@ -17,6 +17,7 @@ from . import (
     counterfactual,
     diagnosis,
     experiments,
+    fixture,
     initiative,
     itinerary,
     local_history,
@@ -1343,6 +1344,23 @@ class Coordinator:
                 # project cannot complete that obligation, even for a homonymous method.
                 targeted = required and routing.pending_targets(catalog, self.sources, evidence, q)
                 if required and not targeted:
+                    # Yield to the actual experiment as soon as a trusted fixture is ready.
+                    # Once it runs, resume navigation to check competing implementations.
+                    if (
+                        self.active
+                        and not q.get("active")
+                        and any(
+                            "fixture" in self.sources[e["source"]]
+                            for e in owned
+                            if routing.read_target(e)
+                        )
+                    ):
+                        try:
+                            if fixture.prepare(self, q):
+                                break
+                        except (ValueError, RecursionError):
+                            # The normal experiment phase records invalid configurations.
+                            pass
                     raw = code_walk.next_step(
                         catalog,
                         self.sources,

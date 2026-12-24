@@ -854,6 +854,22 @@ def _support_path(path):
     return bool(_SUPPORT_PATH.search(path) or name.endswith(("_test", "_stub", "_mock")))
 
 
+def harness_entry(source, path, paths):
+    """Recognize a configured test driver, unless the user or fixture points to it."""
+    checks = source.get("checks")
+    if not isinstance(checks, dict) or any(("/" + path).endswith("/" + p) for p, _ in paths):
+        return False
+    fixture = source.get("fixture")
+    if isinstance(fixture, dict) and fixture.get("path") == path:
+        return False
+    return any(
+        isinstance(arg, str) and not arg.startswith(("-", "/")) and str(PurePosixPath(arg)) == path
+        for command in checks.values()
+        if isinstance(command, list)
+        for arg in command
+    )
+
+
 def _follow(owned, reads, keywords, offer, fallback, paths=()):
     visited = defaultdict(set)
     for e in reads:
@@ -1119,6 +1135,8 @@ def next_step(catalog, sources, evidence, q, initial, *, fallback, permitted=Non
         if source not in catalog or sources.get(source, {}).get("auto_reads") is False:
             return False
         src = sources.get(source, {})
+        if raw.get("action") == "read" and harness_entry(src, raw.get("path", ""), paths):
+            return False
         if (
             repos
             and source != checkout

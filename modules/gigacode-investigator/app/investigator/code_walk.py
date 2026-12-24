@@ -191,6 +191,7 @@ def _groups(catalog, sources, evidence, q):
         spent += int((event.get("artifact") or "").startswith(_PREFIX))
         groups.setdefault(source, []).append(event)
     opened = {}
+    paths = routing._targets(routing._request(q))[3]
     for source, events in groups.items():
         reads = {}
         hits = []
@@ -204,7 +205,11 @@ def _groups(catalog, sources, evidence, q):
             else:
                 seen.add(job["query"])
                 if event.get("code") == 0:
-                    hits.extend(_rows(event))
+                    hits.extend(
+                        row
+                        for row in _rows(event)
+                        if not routing.harness_entry(sources[source], row.path, paths)
+                    )
         if reads:
             opened[source] = (reads, hits, seen)
     return spent, groups, opened

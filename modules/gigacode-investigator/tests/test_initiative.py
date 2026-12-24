@@ -340,6 +340,15 @@ class Adaptive(unittest.TestCase):
         jobs = initiative.candidates(co, q, fallback=True)
         self.assertEqual([x["arguments"] for x in jobs], [{"documentId": "R89"}])
 
+    def test_small_budget_reaches_the_handler_instead_of_exploring_its_driver(self):
+        for operator, expected in [(">=", "declined"), (">", "approved")]:
+            with self.subTest(operator=operator):
+                result = exercise(mode="absent", budget=12, op=operator)
+                self.assert_reproduction(result, expected)
+                self.assertEqual(result["model_calls"], 0)
+                self.assertEqual(result["flow"]["files"], 1)
+                self.assertLess(result["flow"]["checks"], 12)
+
     def test_budget_is_absolute(self):
         result = exercise(budget=1)
         self.assertLessEqual(len(result["calls"]) + len(result["tests"]) + int(result["read"]), 1)
