@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.local/
+*.log
+docs/screenshots/
+.env
+.env.*
+*.jsonl
+!fixtures/formatter-26.11.141.jsonl
+*.sqlite*
+.DS_Store
