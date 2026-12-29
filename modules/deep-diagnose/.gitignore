@@ -1,4 +1,7 @@
 __pycache__/
 *.py[cod]
-state.json
 case-state*.json
+checkpoints/
+state*.json
+*.jsonl
+.dd-*

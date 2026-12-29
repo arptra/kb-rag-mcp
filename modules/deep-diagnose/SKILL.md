@@ -1,33 +1,32 @@
 ---
 name: deep-diagnose
-description: Investigate or resume a difficult business/technical incident in OpsHarness using MCP, business rules, source code and service graphs; continue until evidence, coverage and closure are checked.
+description: Continue difficult banking business incident investigations with OpsHarness/GigaCode, using verified experience, persistent checkpoints, PL+/Java and cross-service paths, with strict separation of historical incident evidence and test environments.
 ---
 
-# Deep Diagnose
+# Deep Diagnose v2
 
-**Do not answer the case yet.** The next action comes from a persistent work queue. An empty search, plausible answer or exhausted context is NOT completion.
+Goal: establish what actually happened, why, and what correction is justified. The customer's or developer's initial explanation is a hypothesis. Do not stop at a plausible answer.
 
-## Start or resume
-1. Read the case request and existing investigation artifacts. Respect approved scope, account permissions, and test/production boundaries. Use only authorized read-only sources; test execution must be expressly allowed.
-2. Resolve the absolute path to this skill and use `python3 <skill>/scripts/state.py init <state.json> --question "<original question>"`. Use a private case directory; reuse an existing state file, do not overwrite it. Preserve existing genuine evidence, not previous verdicts as facts.
-3. Read [references/state.md](references/state.md) for the exact state contract. Discover actual MCP server/tool schemas from the runtime; do not invent tools or assume an unavailable server is available. Populate the server inventory and required source groups. Only mark inventory complete after an actual discovery attempt.
-4. Read the stock OpsHarness diagnose workflow if installed. Use its telemetry methods only when applicable. Do not force a time-window anomaly model onto a business calculation or read benchmark truth/labels as evidence.
+## Non-negotiable source boundary
+- **Test DB/harness/logs: familiarization ONLY.** Inspect schema, table/column descriptions, keys, dependencies, permitted read-only metadata and generic implementation structure. Never fetch client/transaction rows, search production IDs, export/copy test records or use test amounts, rows, absence of rows, logs or execution results to confirm/refute the historical incident. No writes or test execution on this DB. If business data appears accidentally, discard it; do not persist it.
+- Historical observations come only from authorized case-local incident artifacts with traceable production provenance. Complaint text is an allegation until corroborated. KB = intended behavior; code = possible behavior; graph = possible dependencies; memory = search hints. None establishes historical execution.
+- Offline synthetic calculations using invented inputs may illustrate a mechanism; never claim historical proof. Unknown origin is inadmissible. Read [evidence-policy.md](references/evidence-policy.md) before all source access. This policy overrides any generic OpsHarness diagnostic recipe. For enforceable access controls, see [runtime-integration.md](references/runtime-integration.md).
 
-## Execute ONE task at a time
-Repeat this loop until the gate permits a terminal status:
-1. Run `python3 <skill>/scripts/state.py next <state.json>`. Read only the indicated task and the matching section in [references/probes.md](references/probes.md).
-2. Run a real tool query/read/test for that task. On error inspect the actual schema and retry with corrected arguments; on empty results vary the search or use a different permitted source. Never treat an error, truncated response or no rows as proof of absence.
-3. Record a compact evidence record: observation, actual source/locator, kind, and ID of the tool call or artifact when available. Save state atomically (write temp and rename). Store sensitive source material only in its authorized location; use pointers, not copies.
-4. Update the task status. Add newly discovered relevant paths and discriminating checks to the queue. Deduplicate by target + operation + unresolved question. No repeated identical successful request.
-5. Run `next` again. **A task marked done requires positive evidence of what was inspected; a blocked task requires the observed obstacle.** If budget permits, continue all material open directions. Do not invent evidence to pass the gate.
+## Start / resume
+1. Resolve the actual OpsHarness root, current case and available runtime tools. Read native setup/diagnose, dataset profile, registered tools and applicable L1/L2/L3 guidance **if present**; do not run generic telemetry setup on arbitrary data or expose credentials. See [opsharness-memory.md](references/opsharness-memory.md).
+2. Use a private case directory in the authorized contour. Run `python3 <skill>/scripts/state.py init <state.json> --question "<question>"`; reuse v2 state. For v1 use `migrate <old.json> --output <new.json>`; never use legacy verdicts as proof. Read [state.md](references/state.md) for schema.
+3. Discover real MCP inventory, classify each source, check all relevant sources (including KB, code, indirect graph, metadata, incident exports); record actual errors and pagination. Unknown source: discover metadata only, do not query records. Retrieve at most three relevant VERIFIED method cards if available. No bulk memory or prior-case answers.
+4. Set only approved time/tool limits. Checkpoint state before context compression/restart and after each verified result; see [state.md](references/state.md). Resume from frontier, never repeat completed equivalent checks unless source revision or question changed.
 
-## Mandatory analysis
-- Compare expected behavior (primary business rule, applicable version) to actual incident evidence. Find the first divergence, then trace the input/value and enclosing branch guards through PL+/Java, database writes, event consumers and indirect calls.
-- Retain competing mechanisms, including an incorrect premise. Use the smallest check that separates them. Record each result as supported/refuted/blocked; a synthetic reproduction does not establish a historical cause.
-- Follow graph branches in both directions only while they could change the answer. Preserve pagination/frontier when results are incomplete.
-- Reuse verified lessons from OpsHarness L2/L3 if relevant; not a substitute for current evidence.
-- Before proven closure, have an independent reviewer try to disprove the mechanism when the runtime supports this; otherwise report the lack of independent review.
+## One productive loop
+Run `state.py next <state.json>` (same path for every worker). Coordinator is sole writer; workers return compact evidence packets.
+- For a source or task: use actual schema and call the narrowest authorized probe. For TEST, prefer metadata tools; do not query business tables. Apply [probes.md](references/probes.md) for the current section only.
+- Record source identity, origin, locator/revision, receipt, conclusion limits and lineage. Store raw authorized case evidence in place; record pointers, not copies. Checkpoint atomically. Deduplicate by source + revision + operation + question. Correct tool arguments after errors, switch paths when repeated retrieval adds nothing.
+- Expand branches only when they could resolve an important uncertainty. Prioritize the check that rules out the most competing mechanisms cheaply, not the longest search. When stuck, change search modality (KB exact term, source identifier, value slicing, upstream/downstream graph), not just paraphrase the same query.
+- Preserve expected/actual/first divergence/mechanism; trace every material enclosing PL+ guard or Java branch, exact decimal transformations and transitive services; verify causal path forward. Separate observed execution from possible path. Reframe if evidence contradicts original premise.
+- Parallelize independent KB, code/graph, case-evidence tasks only if actual runtime permits; serialize dependent checks, deduplicate and merge via coordinator. Independent reviewer attempts falsification.
 
-## Stop
-Run `python3 <skill>/scripts/state.py gate <state.json>` before any final response. CONTINUE or REPAIR means execute its next step, not write a final report. If a real user-approved time/tool budget or access limit is hit, save the frontier and state why; do not claim proof.
-The gate is a structural check, **not** a truth oracle. Report PROVEN only with corroborated incident evidence and independent review. Otherwise report AMBIGUOUS, BLOCKED or BUDGET_EXHAUSTED. Final report: answer the original question, explain first divergence, cite facts, alternatives and remaining checks. No unverified correction or production mutation.
+## Completion
+Run `state.py gate <state.json>`. CONTINUE/REPAIR means resolve the requested next step within authorized scope/budget. Proven result needs historical evidence for actual, divergence and each causal transition, applicable rule, pinned code, alternatives tested and independent review. Unknown historical input means BLOCKED/AMBIGUOUS, even when code supports a compelling mechanism. Never fabricate or use test data to fill gaps. If material alternatives remain due to genuine limits, record them with the smallest needed artifact.
+Preserve frontier on budget/end. Output expected vs actual, identified divergence, causal chain, source citations, rejected alternatives, correction recommendation (no writes), gaps. Separate historical facts, documented rules, possible mechanisms and test familiarization.
+After a reviewed closed case, follow native evaluate/evolve workflow only in an isolated authorized staging session; main memory learns generalized verified methods, not answers. See [opsharness-memory.md](references/opsharness-memory.md).
