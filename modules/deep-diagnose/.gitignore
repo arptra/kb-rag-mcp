@@ -1,0 +1,4 @@
+__pycache__/
+*.py[cod]
+state.json
+case-state*.json

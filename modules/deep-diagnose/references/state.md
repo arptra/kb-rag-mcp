@@ -1,0 +1,16 @@
+# Minimal state contract
+
+The script creates one JSON file; edit it with a reliable JSON writer, preserving IDs and prior evidence. The initial state contains seven required source groups (not invented MCP server names). After discovery, fill `sources` with one row for each actually advertised MCP server, and add each discovered server ID to `inventory.server_ids`. Inventory completion requires a real discovery observation ID, even if no server is accessible. Never omit a server because it is inconvenient.
+
+- `coverage` / `sources`: rows `{"id":"...", "status":"PENDING|PARTIAL|CHECKED|NOT_RELEVANT|BLOCKED", "evidence":["E1"], "note":"what was examined, what is missing, why irrelevant/blocked", "material":true}`. CHECKED means actual relevant query returned usable data or a verified bounded search; PARTIAL includes omitted pages, unsupported source region or incomplete material. NOT_RELEVANT needs a concrete case-specific reason, not just a generic label.
+- `evidence`: `{"id":"E1","kind":"incident|rule|code|synthetic|query|error|inventory|review","locator":"actual document/version, file+SHA+line, tool event, or test receipt","observation":"short observation" }`. Contradictory facts are preserved. An evidence ID is a reference, not a proof.
+- `tasks`: `{"id":"T1","target":"service/procedure/source","question":"what single uncertainty this check will resolve","priority":10,"status":"PENDING|DONE|BLOCKED","evidence":[],"material":true}`. Smaller priority runs first. Never mark DONE with only error evidence; do not remove pending tasks just to pass closure.
+- `hypotheses`: `{"id":"H1","mechanism":"concrete cause","status":"OPEN|SUPPORTED|REFUTED|BLOCKED","evidence":[],"material":true}`. At least two distinct mechanisms before proven closure; never manufacture variants to hit a count. If no genuine alternatives exist, report insufficient justification for this strict gate.
+- `claims`: `expected`, `actual`, `divergence`, `mechanism`, each `{"text":"...", "evidence":["..."]}`. Expected must cite rule evidence; actual and divergence must cite historical incident evidence; mechanism must cite code and historical incident facts. Where this cannot be established, report uncertainty.
+- `review`: `{"status":"PENDING|PASSED|FAILED|UNAVAILABLE","independent":false,"evidence":[],"note":""}`. PASSED with independent reviewer and actual review evidence is required for proven closure.
+- `budget`: optional explicit `max_seconds` and `max_tool_calls`; `tool_calls` is an observed count (if known), not an estimate. The script enforces recorded time/count when set; an external runtime supervisor must count actual tool events and enforce hard execution limits. Do not claim a recorded count is tamper-proof.
+- `inventory`: `{"complete":false,"server_ids":[],"evidence":[]}`.
+
+See `next` output for the current action. Its output is intentionally compact. Keep IDs unique. For an old state with schema mismatch, migrate a copy without deleting evidence or overwriting original case state.
+
+Important: the script checks structure and referenced evidence IDs only. It neither queries MCP directly nor validates whether a model's claims about observations are factually true. Independent review and actual tool results are mandatory.
